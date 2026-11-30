@@ -167,16 +167,25 @@ class AgentOpsDashboardTab:
         steps = ttk.LabelFrame(detail_frame, text="Steps", padding=6)
         steps.pack(fill=tk.X, pady=(0, 6))
         self._step_bars: Dict[str, ttk.Progressbar] = {}
+        self._step_bar_vars: Dict[str, tk.DoubleVar] = {}
         self._step_labels: Dict[str, tk.StringVar] = {}
         for key, title in (("backup", "Backup"), ("upload", "Upload"), ("restore", "Restore")):
             row = ttk.Frame(steps)
             row.pack(fill=tk.X, pady=2)
             ttk.Label(row, text=title, width=8).pack(side=tk.LEFT)
-            bar = ttk.Progressbar(row, length=220, mode="determinate", maximum=100)
+            pct_var = tk.DoubleVar(value=0.0)
+            bar = ttk.Progressbar(
+                row,
+                length=220,
+                mode="determinate",
+                maximum=100,
+                variable=pct_var,
+            )
             bar.pack(side=tk.LEFT, padx=(4, 8), fill=tk.X, expand=True)
             st = tk.StringVar(value="—")
             ttk.Label(row, textvariable=st, width=10).pack(side=tk.LEFT)
             self._step_bars[key] = bar
+            self._step_bar_vars[key] = pct_var
             self._step_labels[key] = st
         self.error_preview_var = tk.StringVar(value="")
         tk.Label(
@@ -405,6 +414,14 @@ class AgentOpsDashboardTab:
                     return "OK"
         return "—"
 
+    def _set_step_bar_value(self, key: str, value: float) -> None:
+        pct_var = self._step_bar_vars.get(key)
+        if pct_var is not None:
+            pct_var.set(value)
+        bar = self._step_bars.get(key)
+        if bar is not None:
+            bar["value"] = value
+
     def _update_step_bars(self, row: Dict[str, Any]) -> None:
         state = self._effective_step_state(row)
         for key, bar in self._step_bars.items():
@@ -415,13 +432,13 @@ class AgentOpsDashboardTab:
             pct = slot.get("percent")
             label = self._step_labels[key]
             if st == "success":
-                bar["value"] = 100
+                self._set_step_bar_value(key, 100)
                 label.set("OK")
             elif st == "failed":
-                bar["value"] = 0
+                self._set_step_bar_value(key, 0)
                 label.set("FAIL")
             elif st == "skipped":
-                bar["value"] = 0
+                self._set_step_bar_value(key, 0)
                 label.set("skip")
             elif st == "running":
                 if pct is not None:
@@ -429,27 +446,51 @@ class AgentOpsDashboardTab:
                         val = max(0.0, min(100.0, float(pct)))
                     except (TypeError, ValueError):
                         val = 0.0
-                    bar["value"] = val
-                    label.set(f"{int(val)}%")
+                    self._set_step_bar_value(key, val)
+                    label.set(f"{int(round(val))}%")
                 else:
-                    bar["value"] = 0
+                    self._set_step_bar_value(key, 0)
                     label.set("…" if key != "restore" else "0%")
             else:
-                bar["value"] = 0
+                self._set_step_bar_value(key, 0)
                 label.set("—")
+
+    def _log_view_at_bottom(self) -> bool:
+        try:
+            _first, last = self.log_text.yview()
+            return float(last) >= 0.99
+        except tk.TclError:
+            return True
 
     def _update_log_tail(self, row: Dict[str, Any], *, scroll: bool = True) -> None:
         lines = list(row.get("log_lines") or [])
         err = (row.get("error_preview") or "").strip()
         self.error_preview_var.set(f"Last error: {err}" if err else "")
+        follow_tail = scroll or self._log_view_at_bottom()
+        saved_view: Optional[tuple] = None
+        if not follow_tail:
+            try:
+                saved_view = self.log_text.yview()
+            except tk.TclError:
+                saved_view = None
+
+        body = (
+            "\n".join(lines)
+            if lines
+            else "(no live log yet — job output appears here while running)\n"
+        )
+
         self.log_text.config(state=tk.NORMAL)
         self.log_text.delete("1.0", tk.END)
-        if lines:
-            self.log_text.insert(tk.END, "\n".join(lines))
-        else:
-            self.log_text.insert(tk.END, "(no live log yet — job output appears here while running)\n")
-        if scroll:
+        self.log_text.insert(tk.END, body)
+
+        if follow_tail:
             self.log_text.see(tk.END)
+        elif saved_view is not None:
+            try:
+                self.log_text.yview_moveto(float(saved_view[0]))
+            except tk.TclError:
+                pass
         self.log_text.config(state=tk.DISABLED)
 
     def _apply_filter(self) -> None:

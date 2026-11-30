@@ -50,6 +50,8 @@ Upload/restore only (backups already done):
 }
 ```
 
+**Full setup, MCP config, and copy-paste agent prompts:** [MCP_USER_GUIDE.md](MCP_USER_GUIDE.md)
+
 ## MCP (Cursor and other clients)
 
 ```powershell
@@ -79,9 +81,17 @@ Tools exposed:
 
 | Tool | Purpose |
 |------|---------|
-| `amt_validate_job` | Check job JSON |
+| `amt_check_environment_profiles` | MI/blob pairing issues before migrate |
+| `amt_get_org_context` | Org paths, env profiles, az-login UPN hint |
+| `amt_discover_sql_sources` | Servers/DBs from backup history + run logs |
+| `amt_list_sql_databases` | Live SQL inventory (optional demo filter) |
+| `amt_validate_job` / `amt_validate_job_json` | Pre-flight gate (Entra user before backup) |
+| `amt_prepare_job_payload` | Merge org/env defaults |
+| `amt_start_migration_run` | Validate → async run (`amt_get_migration_run` to poll) |
+| `amt_build_resume_job` | Retry failed steps from `result.json` |
 | `amt_run_bulk_local_backup_blob_restore` | Run from job file path |
-| `amt_run_bulk_job_json` | Run from inline JSON |
+| `amt_run_bulk_job_json` | Inline JSON (`async_run`, `strict_validate`) |
+| `amt_run_playbook` | Declarative multi-step flows |
 
 The worker must run on **Windows** on a machine that can reach source SQL, blob storage, and the target server (ODBC, azcopy, Entra sign-in as needed).
 
@@ -100,7 +110,70 @@ Saved in `%APPDATA%\\AzureMigrationTool\\environment_profiles.json` (wizard step
 
 ### GUI auto-start
 
-When the desktop app opens (and `mcp` is installed), it starts **streamable HTTP** MCP on `http://127.0.0.1:7823/mcp`. Endpoint is also written to `%APPDATA%\\AzureMigrationTool\\mcp_endpoint.json`. Disable with `AZURE_MIGRATION_TOOL_DISABLE_MCP=1`.
+When the desktop app opens (and `mcp` is installed), it starts **streamable HTTP** MCP on `http://127.0.0.1:7823/mcp`.  
+**Help / prompts:** `GET http://127.0.0.1:7823/help` (or `?format=markdown`).  
+Endpoint is also written to `%APPDATA%\\AzureMigrationTool\\mcp_endpoint.json` (`help_url` included). Disable with `AZURE_MIGRATION_TOOL_DISABLE_MCP=1`.
+
+### Local-first agent workflow (no Azure infra)
+
+Uses only files on this PC:
+
+| File | Purpose |
+|------|---------|
+| `mcp_agent_runs.json` | Async run handles, progress, log tail |
+| `mcp_agent_events.jsonl` | Step/run events for agents |
+| `run_history.json` | Same history as AgentOps dashboard |
+
+**Suggested agent sequence**
+
+1. `amt_get_org_context` — UNC path, blob prefix, az-login UPN  
+2. `amt_discover_sql_sources` or `amt_list_sql_databases` — pick a demo DB  
+3. `amt_run_local_agent_workflow(source_server, database, environment=qa)` — validate + queue run  
+4. `amt_wait_migration_run(run_handle)` or `amt_tail_local_events(run_handle)` — observe  
+5. On partial failure: `amt_build_resume_job(result_path, steps_json='["restore"]')` → `amt_start_migration_run`
+
+No Service Bus, Cosmos, or Key Vault required; blob/MI still use your existing Azure storage and `az login`.
+
+### Any external agent (Codex, Antigravity, Claude, etc.)
+
+**One-time on the worker PC:** run the GUI Organization wizard once, save environment profiles, `az login`, keep the app open (or run stdio MCP).
+
+**Agent MCP config (HTTP — while GUI is running):**
+
+```json
+{
+  "mcpServers": {
+    "azure-migration-tool": {
+      "url": "http://127.0.0.1:7823/mcp"
+    }
+  }
+}
+```
+
+**stdio (no GUI):**
+
+```json
+{
+  "mcpServers": {
+    "azure-migration-tool": {
+      "command": "python",
+      "args": ["-m", "azure_migration_tool.mcp_server"],
+      "cwd": "C:\\Users\\YOU\\Desktop\\program\\github\\azure_migration_tool"
+    }
+  }
+}
+```
+
+**Minimal prompt an agent can use (no paths, no job JSON):**
+
+> Call `amt_discover_sql_sources`, pick a `demo_candidates` database, then `amt_run_local_agent_workflow` with `source_server` and `database`, then `amt_wait_migration_run`. On failure use `amt_build_resume_job`.
+
+**Smoke test script (same as an agent would do):**
+
+```powershell
+python azure_migration_tool/scripts/mcp_agent_e2e_test.py --list-only
+python azure_migration_tool/scripts/mcp_agent_e2e_test.py --server db-surveydesign-test --database SurveyFormExport_PreProd --environment qa
+```
 
 ## Agent flow
 

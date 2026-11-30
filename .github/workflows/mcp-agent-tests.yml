@@ -1,0 +1,29 @@
+name: MCP agent unit tests
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - 'azure_migration_tool/**'
+      - '.github/workflows/mcp-agent-tests.yml'
+  pull_request:
+    branches: [main, master]
+    paths:
+      - 'azure_migration_tool/**'
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install package deps
+        run: pip install -r azure_migration_tool/requirements.txt
+
+      - name: MCP agent unit tests
+        run: python -m unittest azure_migration_tool.test_mcp_agent -v

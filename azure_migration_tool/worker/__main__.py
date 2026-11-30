@@ -67,6 +67,13 @@ def _validate_job(job: Dict[str, Any]) -> list[str]:
         tgt = job.get("restore_target") or {}
         if not (tgt.get("server") or "").strip():
             issues.append("restore_target.server is required when restore step is enabled.")
+        auth = (tgt.get("auth") or "entra_mfa").strip().lower()
+        if auth in ("entra_mfa", "entra_password", "azure_ad", "active_directory_interactive"):
+            if not (tgt.get("user") or "").strip():
+                issues.append(
+                    "restore_target.user (UPN/email) is required for Entra restore "
+                    "(set in payload, profile restore_user, or sign in via az login)."
+                )
     return issues
 
 

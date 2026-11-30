@@ -226,7 +226,7 @@ class PrerequisitesToolTab:
         dest = f"{row.get('dest_server', '')}/{row.get('dest_db', '')}"
         cont = row.get("blob_container") or self._blob_defaults().get("blob_container", "")
         if res:
-            src_st = "OK" if res.src_ok else "FAIL"
+            src_st = "OK" if res.src_ok and getattr(res, "src_backup_ok", True) else "FAIL"
             if not res.dest_ok:
                 dest_st = "FAIL"
             elif getattr(res, "dest_db_exists", False):
@@ -310,7 +310,14 @@ class PrerequisitesToolTab:
                     rec[key] = "***"
             res = self._results.get(iid)
             if res:
-                rec["check_src"] = "OK" if res.src_ok else "FAIL"
+                rec["check_src"] = (
+                    "OK" if res.src_ok and getattr(res, "src_backup_ok", True) else "FAIL"
+                )
+                rec["check_src_backup"] = (
+                    "OK" if getattr(res, "src_backup_ok", True) else "FAIL"
+                )
+                if getattr(res, "src_backup_detail", ""):
+                    rec["check_src_backup_detail"] = res.src_backup_detail
                 rec["check_dest"] = (
                     "WARN"
                     if res.dest_ok and getattr(res, "dest_db_exists", False)
@@ -479,6 +486,8 @@ class PrerequisitesToolTab:
             if res is not None:
                 self._results[rid] = res
                 self._refresh_tree_row(rid)
+                if rid in self.tree.selection():
+                    self._on_select(None)
         if inflight == 0:
             self.cancel_btn.config(state=tk.DISABLED)
             fails = sum(1 for r in self._results.values() if not getattr(r, "passed", False))
@@ -601,15 +610,15 @@ class PrerequisitesToolTab:
             ):
                 return
         try:
-            from azure_migration_tool.worker.__main__ import _validate_job
-        except ImportError:
-            from worker.__main__ import _validate_job  # type: ignore[no-redef]
-        try:
             from azure_migration_tool.src.orchestration.job_defaults import (
                 prepare_job_with_defaults,
             )
         except ImportError:
             from src.orchestration.job_defaults import prepare_job_with_defaults
+        try:
+            from azure_migration_tool.src.orchestration.mcp_agent import validate_prepared_job
+        except ImportError:
+            from src.orchestration.mcp_agent import validate_prepared_job
 
         mw = self.main_window
         pp = getattr(mw, "_project_path", None) or None
@@ -618,7 +627,8 @@ class PrerequisitesToolTab:
         for row in configs:
             job = self._build_mcp_job_for_row(dict(row), pp)
             prepared = prepare_job_with_defaults(dict(job))
-            for issue in _validate_job(prepared):
+            report = validate_prepared_job(prepared)
+            for issue in report.get("issues") or []:
                 label = row.get("row_label") or row.get("src_db")
                 blockers.append(f"{label}: {issue}")
             bundles.append((dict(row), prepared))

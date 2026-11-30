@@ -176,7 +176,7 @@ def append_run_history_log(job_id: str, message: str) -> None:
         row["log_lines"] = logs[-400:]
         state = dict(row.get("step_state") or default_step_state())
         changed = False
-        for step_key, log_step in (("restore", "restore"), ("backup", "backup")):
+        for step_key, log_step in (("upload", "upload"), ("restore", "restore"), ("backup", "backup")):
             pct = latest_percent_from_logs(logs, log_step)
             if pct is None:
                 continue

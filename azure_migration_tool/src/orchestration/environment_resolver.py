@@ -78,6 +78,17 @@ def resolve_environment_for_job(job: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _fallback_entra_user() -> str:
+    try:
+        from azure_migration_tool.src.orchestration.mcp_agent import infer_entra_user_from_environment
+    except ImportError:
+        try:
+            from src.orchestration.mcp_agent import infer_entra_user_from_environment
+        except ImportError:
+            return ""
+    return infer_entra_user_from_environment()
+
+
 def apply_environment_to_job(job: Dict[str, Any]) -> Dict[str, Any]:
     """
     Fill missing restore_target / blob fields from the resolved environment profile.
@@ -127,6 +138,16 @@ def apply_environment_to_job(job: Dict[str, Any]) -> Dict[str, Any]:
         tgt["target_managed_instance"] = prof["target_managed_instance"]
     if _is_empty(tgt.get("user")) and prof.get("restore_user"):
         tgt["user"] = prof["restore_user"]
+    auth_mode = (tgt.get("auth") or "entra_mfa").strip().lower()
+    if _is_empty(tgt.get("user")) and auth_mode in (
+        "entra_mfa",
+        "entra_password",
+        "azure_ad",
+        "active_directory_interactive",
+    ):
+        cli_user = _fallback_entra_user()
+        if cli_user:
+            tgt["user"] = cli_user
 
     blob_keys_from_profile = (
         "auth_mode",

@@ -40,27 +40,69 @@ _BACKUP_LOG_PROGRESS = re.compile(
 _PERCENT_ANYWHERE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
 
 
+_UPLOAD_FILE_PROGRESS = re.compile(
+    r"upload\s+progress:\s*(\d+)\s*/\s*(\d+)",
+    re.IGNORECASE,
+)
+
+
+def _upload_percent_from_line(text: str) -> Optional[float]:
+    try:
+        from src.utils.blob_upload_progress import parse_azcopy_progress_line
+    except ImportError:
+        from azure_migration_tool.src.utils.blob_upload_progress import parse_azcopy_progress_line
+    prog = parse_azcopy_progress_line(text)
+    if prog is not None:
+        return max(0.0, min(100.0, float(prog.percent)))
+    m = _UPLOAD_FILE_PROGRESS.search(text or "")
+    if m:
+        total = int(m.group(2))
+        if total > 0:
+            return max(0.0, min(100.0, 100.0 * int(m.group(1)) / total))
+    lower = (text or "").lower()
+    if "upload" not in lower and "azcopy" not in lower:
+        return None
+    m = _PERCENT_ANYWHERE.search(text or "")
+    if not m:
+        return None
+    try:
+        return max(0.0, min(100.0, float(m.group(1))))
+    except ValueError:
+        return None
+
+
 def latest_percent_from_logs(log_lines: Optional[List[str]], step: str) -> Optional[float]:
-    if step not in ("restore", "backup"):
+    if step not in _STEP_NAMES:
         return None
     best: Optional[float] = None
     for line in log_lines or []:
         text = str(line)
+        val: Optional[float] = None
         if step == "backup":
             m = _BACKUP_LOG_PROGRESS.search(text)
-        else:
+            if not m:
+                if "[backup progress]" not in text.lower():
+                    continue
+                m = _PERCENT_ANYWHERE.search(text)
+            if m:
+                try:
+                    val = max(0.0, min(100.0, float(m.group(1))))
+                except ValueError:
+                    val = None
+        elif step == "restore":
             m = _RESTORE_LOG_PROGRESS.search(text)
-        if not m:
-            if step == "backup" and "[backup progress]" not in text.lower():
-                continue
-            if step == "restore" and "restore" not in text.lower() and "[progress]" not in text.lower():
-                continue
-            m = _PERCENT_ANYWHERE.search(text)
-        if not m:
-            continue
-        try:
-            val = max(0.0, min(100.0, float(m.group(1))))
-        except ValueError:
+            if not m:
+                if "restore" not in text.lower() and "[progress]" not in text.lower():
+                    continue
+                m = _PERCENT_ANYWHERE.search(text)
+            if m:
+                try:
+                    val = max(0.0, min(100.0, float(m.group(1))))
+                except ValueError:
+                    val = None
+        elif step == "upload":
+            val = _upload_percent_from_line(text)
+        if val is None:
             continue
         if best is None or val > best:
             best = val

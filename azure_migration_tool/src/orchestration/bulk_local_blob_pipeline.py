@@ -261,6 +261,7 @@ def upload_single_backup_run(
     *,
     cancel_event: Optional[threading.Event] = None,
     log: Optional[LogFn] = None,
+    on_azcopy_line: Optional[Callable[[str], None]] = None,
 ) -> Tuple[bool, Optional[str]]:
     """Upload one database's backup files. Returns (success, error)."""
     log = log or _default_log
@@ -317,6 +318,7 @@ def upload_single_backup_run(
         delete_local_after_upload=delete_local,
         require_azcopy=True,
         log=log,
+        on_azcopy_line=on_azcopy_line,
     )
     uploaded = int(batch.get("uploaded", 0))
     failed = int(batch.get("failed", 0))
@@ -739,13 +741,26 @@ def _process_database_pipeline(
     row["run"] = run
 
     if do_upload:
-        progress("upload", "running", "upload to blob")
+        progress("upload", "running", "0%")
         tlog("Step 2/3 upload started")
+
+        def on_upload_azcopy(line: str) -> None:
+            try:
+                from src.utils.blob_upload_progress import parse_azcopy_progress_line
+            except ImportError:
+                from azure_migration_tool.src.utils.blob_upload_progress import (
+                    parse_azcopy_progress_line,
+                )
+            prog = parse_azcopy_progress_line(line)
+            if prog is not None:
+                progress("upload", "running", f"{prog.percent:.0f}%")
+
         ok, err = upload_single_backup_run(
             run,
             storage_dict,
             cancel_event=cancel_event,
             log=tlog,
+            on_azcopy_line=on_upload_azcopy,
         )
         row["upload"] = "success" if ok else "failed"
         if not ok:

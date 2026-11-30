@@ -29,8 +29,10 @@ class PrerequisiteRowResult:
     dest_ok: bool
     src_blob_ok: bool
     dest_blob_ok: bool
+    src_backup_ok: bool = True
     src_detail: str = ""
     dest_detail: str = ""
+    src_backup_detail: str = ""
     dest_db_exists: bool = False
     src_blob_detail: str = ""
     dest_blob_detail: str = ""
@@ -42,6 +44,8 @@ class PrerequisiteRowResult:
     @property
     def passed(self) -> bool:
         if not (self.src_ok and self.dest_ok and self.dest_blob_ok):
+            return False
+        if not self.src_backup_ok:
             return False
         if self.unc_ok is False:
             return False
@@ -57,6 +61,64 @@ class PrerequisiteRowResult:
     @property
     def blob_detail(self) -> str:
         return f"Src: {self.src_blob_detail} | Dest: {self.dest_blob_detail}"
+
+    def summary_block_lines(self) -> List[str]:
+        """Human-readable end-of-run summary for the prerequisites log panel."""
+        failures: List[str] = []
+        if not self.src_ok:
+            failures.append(f"Source SQL connection — {self.src_detail or 'failed'}")
+        elif not self.src_backup_ok:
+            failures.append(
+                f"Source BACKUP DATABASE permission — {self.src_backup_detail or 'denied'}"
+            )
+        if not self.dest_ok:
+            failures.append(f"Destination SQL connection — {self.dest_detail or 'failed'}")
+        if self.unc_ok is False:
+            failures.append(f"Source UNC backup path — {self.unc_detail or 'not reachable by SQL'}")
+        if not self.src_blob_ok:
+            failures.append(f"UNC / blob (source path) — {self.src_blob_detail or 'failed'}")
+        if not self.dest_blob_ok:
+            failures.append(f"Destination SQL → blob — {self.dest_blob_detail or 'failed'}")
+
+        lines: List[str] = ["", "--- Quick check result ---"]
+        overall = "PASS" if self.passed else "FAIL"
+        lines.append(f"OVERALL: {overall}  ({self.label})")
+
+        if failures:
+            lines.append("")
+            lines.append("Failed (migration blocked until fixed):")
+            for item in failures:
+                lines.append(f"  • {item}")
+        else:
+            lines.append("")
+            lines.append("Required checks: all passed.")
+
+        if self.warnings:
+            lines.append("")
+            lines.append("Warnings (review before migrate):")
+            seen: set[str] = set()
+            for w in self.warnings:
+                w = (w or "").strip()
+                if not w or w in seen:
+                    continue
+                seen.add(w)
+                lines.append(f"  • {w}")
+
+        if self.dest_db_exists and self.dest_ok:
+            lines.append("")
+            lines.append(
+                "Note: destination database already exists — restore may require drop confirmation."
+            )
+
+        if not self.passed:
+            lines.append("")
+            lines.append(
+                "Next step: fix each failed item above, then run Quick check again "
+                "before Start migration."
+            )
+
+        lines.append("--- end result ---")
+        return lines
 
 
 def _norm_auth(auth: Optional[str]) -> str:
@@ -171,6 +233,82 @@ def test_sql_connection(
         cur.close()
         conn.close()
         return True, f"OK: {row[0]}, login={row[1]}"
+    except Exception as ex:
+        return False, str(ex)[:400]
+
+
+def test_src_backup_database_permission(
+    role: str,
+    server: str,
+    database: str,
+    auth: str,
+    user: str,
+    password: Optional[str],
+    log: LogFn,
+) -> tuple[bool, str]:
+    """Verify the connected login can BACKUP DATABASE (same check migration backup needs)."""
+    server = (server or "").strip()
+    database = (database or "").strip()
+    if not server or not database:
+        return False, f"{role}: server or database is empty"
+
+    auth_l = _norm_auth(auth)
+    if auth_l == "entra_mfa" and not (user or "").strip():
+        return False, f"{role}: UPN required for Entra MFA"
+    if auth_l == "sql" and (not user or not password):
+        return False, f"{role}: SQL login and password required"
+
+    try:
+        import pyodbc
+        from ..utils.database import build_conn_str, connect_to_database, pick_sql_driver
+    except ImportError:
+        from src.utils.database import build_conn_str, connect_to_database, pick_sql_driver
+
+    import logging
+
+    temp_log = logging.getLogger("prereq_backup_perm")
+    driver = pick_sql_driver(temp_log)
+    log(f"{role}: BACKUP DATABASE permission on {server} / {database} ({auth_l})...")
+    sql = """
+        SELECT
+            SUSER_SNAME() AS login_name,
+            CAST(CASE
+                WHEN IS_SRVROLEMEMBER('sysadmin') = 1 THEN 1
+                WHEN IS_MEMBER('db_owner') = 1 THEN 1
+                WHEN HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'BACKUP DATABASE') = 1 THEN 1
+                ELSE 0
+            END AS int) AS can_backup
+    """
+    try:
+        if auth_l == "entra_mfa":
+            conn = connect_to_database(
+                server,
+                database,
+                user.strip(),
+                driver,
+                auth_l,
+                None,
+                timeout=_QUICK_ODBC_TIMEOUT,
+                logger=temp_log,
+            )
+        else:
+            conn_str = build_conn_str(server, database, user or "", driver, auth_l, password)
+            conn = pyodbc.connect(conn_str, timeout=_QUICK_ODBC_TIMEOUT)
+        cur = conn.cursor()
+        cur.execute(sql)
+        row = cur.fetchone()
+        cur.close()
+        conn.close()
+        if not row:
+            return False, "Could not evaluate BACKUP DATABASE permission"
+        login_name = (row[0] or "").strip() or "?"
+        if int(row[1] or 0) != 1:
+            return (
+                False,
+                f"BACKUP DATABASE denied for login '{login_name}' on [{database}] "
+                f"(needs sysadmin, db_owner, db_backupoperator, or explicit BACKUP DATABASE grant).",
+            )
+        return True, f"BACKUP DATABASE allowed for {login_name}"
     except Exception as ex:
         return False, str(ex)[:400]
 
@@ -660,21 +798,25 @@ def run_row_prerequisites_bounded(
         or f"{row.get('src_db', '?')} → {row.get('dest_db', '?')}"
     )
     msg = f"Prerequisite check timed out after {timeout_sec}s"
-    return PrerequisiteRowResult(
+    result = PrerequisiteRowResult(
         label=label,
         src_ok=False,
         dest_ok=False,
         src_blob_ok=False,
         dest_blob_ok=False,
+        src_backup_ok=False,
         src_detail=msg,
         dest_detail=msg,
+        src_backup_detail=msg,
         src_blob_detail=msg,
         dest_blob_detail=msg,
         unc_ok=False,
         unc_detail=msg,
         warnings=[msg],
-        logs=[msg],
+        logs=[msg, f"=== {label} ==="],
     )
+    result.logs.extend(result.summary_block_lines())
+    return result
 
 
 def merge_row_with_defaults(row: Dict[str, Any], defaults: Dict[str, Any]) -> Dict[str, Any]:
@@ -699,7 +841,9 @@ def run_row_prerequisites(row: Dict[str, Any], log: Optional[LogFn] = None) -> P
         _log(msg)
 
     inner(f"=== {label} ===")
-    inner("Quick sanity only — verifies connectivity/storage; does not migrate data.")
+    inner(
+        "Quick sanity only — connectivity, BACKUP DATABASE permission, storage; does not migrate data."
+    )
     skip_unc = bool(row.get("_skip_unc_probe") or row.get("skip_unc_probe"))
 
     src_ok, src_msg = test_sql_connection(
@@ -711,6 +855,21 @@ def run_row_prerequisites(row: Dict[str, Any], log: Optional[LogFn] = None) -> P
         row.get("src_password"),
         inner,
     )
+
+    src_backup_ok = True
+    src_backup_msg = "Not checked (source connection failed)"
+    if src_ok:
+        src_backup_ok, src_backup_msg = test_src_backup_database_permission(
+            "Source",
+            str(row.get("src_server") or ""),
+            str(row.get("src_db") or ""),
+            str(row.get("src_auth") or "windows"),
+            str(row.get("src_user") or ""),
+            row.get("src_password"),
+            inner,
+        )
+        if not src_backup_ok:
+            warnings.append(src_backup_msg)
 
     dest_ok, dest_msg, dest_warnings, dest_db_exists = test_dest_server(
         str(row.get("dest_server") or ""),
@@ -760,23 +919,16 @@ def run_row_prerequisites(row: Dict[str, Any], log: Optional[LogFn] = None) -> P
     if src_ok and dest_ok and unc_blob_ok and dest_blob_ok and (unc_ok is None or unc_ok):
         inner("Sanity OK — migration prerequisites look reachable.")
 
-    inner(
-        f"Summary: src={'OK' if src_ok else 'FAIL'} dest={'OK' if dest_ok else 'FAIL'} "
-        f"src_unc={'—' if unc_ok is None else ('OK' if unc_ok else 'FAIL')} "
-        f"unc_blob={'OK' if unc_blob_ok else 'FAIL'} dest_blob={'OK' if dest_blob_ok else 'FAIL'} "
-        f"dest_db={'EXISTS' if dest_db_exists else 'new'} warnings={len(warnings)}"
-    )
-    for w in warnings:
-        inner(f"[WARN] {w}")
-
-    return PrerequisiteRowResult(
+    result = PrerequisiteRowResult(
         label=label,
         src_ok=src_ok,
         dest_ok=dest_ok,
         src_blob_ok=src_blob_ok,
         dest_blob_ok=dest_blob_ok,
+        src_backup_ok=src_backup_ok,
         src_detail=src_msg,
         dest_detail=dest_msg,
+        src_backup_detail=src_backup_msg,
         dest_db_exists=dest_db_exists,
         src_blob_detail=src_blob_msg,
         dest_blob_detail=dest_blob_msg,
@@ -785,6 +937,11 @@ def run_row_prerequisites(row: Dict[str, Any], log: Optional[LogFn] = None) -> P
         warnings=warnings,
         logs=lines,
     )
+    for line in result.summary_block_lines():
+        inner(line)
+
+    result.logs = lines
+    return result
 
 
 def run_workstation_baseline(log: Optional[LogFn] = None) -> List[tuple[str, bool, str]]:

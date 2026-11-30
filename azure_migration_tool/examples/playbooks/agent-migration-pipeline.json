@@ -1,0 +1,32 @@
+{
+  "playbook_id": "agent-migration-pipeline",
+  "name": "Agent — discover, validate, run, brief",
+  "description": "Prepare job, validate gates, execute pipeline, export migration brief.",
+  "variables": {
+    "job_json": {}
+  },
+  "steps": [
+    {
+      "id": "validate",
+      "tool": "validate_job_json",
+      "args": { "job_json": "{{vars.job_json}}" },
+      "save_as": "validated"
+    },
+    {
+      "id": "run",
+      "tool": "run_bulk_job_json",
+      "args": { "job_json": "{{steps.validated.effective_job}}" },
+      "save_as": "run",
+      "optional": false
+    },
+    {
+      "id": "brief",
+      "tool": "export_migration_brief",
+      "args": {
+        "output_path": "{{vars.brief_path}}",
+        "result_path": "{{steps.run.result_path}}"
+      },
+      "optional": true
+    }
+  ]
+}

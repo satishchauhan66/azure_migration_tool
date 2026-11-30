@@ -130,6 +130,8 @@ def _tool_resolve_environment(
         "restore_target": {
             "server": (prof.get("mi_server") or "").strip(),
             "target_managed_instance": bool(prof.get("target_managed_instance", True)),
+            "auth": "entra_mfa",
+            "user": (prof.get("restore_user") or "").strip(),
         },
         "blob": {
             "profile": env,
@@ -210,6 +212,32 @@ def _tool_export_migration_brief(
     return {"brief_path": str(out)}
 
 
+def _tool_validate_job_json(job_json: Any) -> Dict[str, Any]:
+    from azure_migration_tool.src.orchestration.mcp_agent import prepare_and_validate_job
+
+    if isinstance(job_json, dict):
+        raw = job_json
+    else:
+        raw = json.loads(str(job_json))
+    job, report = prepare_and_validate_job(raw)
+    return {"validation": report, "effective_job": job}
+
+
+def _tool_build_resume_job(
+    result_path: str,
+    steps_json: str = "",
+    restore_user: str = "",
+) -> Dict[str, Any]:
+    from azure_migration_tool.src.orchestration.mcp_agent import build_resume_job
+
+    steps: List[str] = []
+    if steps_json and str(steps_json).strip():
+        parsed = json.loads(steps_json)
+        if isinstance(parsed, list):
+            steps = [str(s) for s in parsed]
+    return build_resume_job(result_path, steps=steps or None, restore_user=restore_user)
+
+
 def _tool_list_run_history(limit: int = 50) -> Dict[str, Any]:
     try:
         from gui.utils.run_history import load_run_history, summarize_history
@@ -228,6 +256,8 @@ TOOL_HANDLERS: Dict[str, Callable[..., Dict[str, Any]]] = {
         result_path=result_path,
     ),
     "validate_job": _tool_validate_job,
+    "validate_job_json": _tool_validate_job_json,
+    "build_resume_job": _tool_build_resume_job,
     "import_job_spreadsheet": _tool_import_job_spreadsheet,
     "export_migration_brief": _tool_export_migration_brief,
     "list_run_history": _tool_list_run_history,

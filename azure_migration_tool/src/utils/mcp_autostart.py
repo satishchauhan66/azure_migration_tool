@@ -25,8 +25,23 @@ def _endpoint_settings_path() -> Path:
 
 def write_mcp_endpoint_file(url: str, port: int) -> None:
     path = _endpoint_settings_path()
+    try:
+        from azure_migration_tool.src.orchestration.mcp_help import mcp_help_url
+    except ImportError:
+        try:
+            from src.orchestration.mcp_help import mcp_help_url
+        except ImportError:
+            mcp_help_url = lambda **_kw: f"http://127.0.0.1:{port}/help"  # type: ignore[misc, assignment]
     path.write_text(
-        json.dumps({"url": url, "port": port, "transport": "streamable-http"}, indent=2),
+        json.dumps(
+            {
+                "url": url,
+                "port": port,
+                "transport": "streamable-http",
+                "help_url": mcp_help_url(port=port),
+            },
+            indent=2,
+        ),
         encoding="utf-8",
     )
 
