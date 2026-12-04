@@ -151,6 +151,17 @@ def build_pyinstaller(app_dir: Path, console: bool = False) -> bool:
     if drivers_dir.exists():
         datas_list.append((str(drivers_dir), 'drivers'))
 
+    java_bundle = app_dir / 'installer' / 'java'
+    java_exe = java_bundle / 'bin' / 'java.exe'
+    if java_exe.is_file():
+        datas_list.append((str(java_bundle), 'bundle/java'))
+        print(f"  [OK] Bundling Java for DB2 JDBC: {java_exe}")
+    else:
+        print(
+            "  [INFO] Java not embedded in exe — run installer\\download_java.ps1 "
+            "and rebuild, or use build_installer.ps1 -IncludeJava"
+        )
+
     # BCP / SQL Command Line Utilities MSI (run installer/build_installer.ps1 to download)
     for tools_candidate in (app_dir / 'tools', app_dir / 'installer' / 'tools'):
         if tools_candidate.is_dir() and any(tools_candidate.glob('*.msi')):

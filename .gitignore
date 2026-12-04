@@ -125,11 +125,14 @@ azure_migration_tool/examples/jobs/*_local.json
 # Config files that may contain connection strings, passwords, keys
 database_config.json
 azure_database_config.json
-*config*.json
 *_config.json
 config.json
 config.local.json
 config.*.json
+# Broad pattern — allow documented examples and CI schema files only
+*config*.json
+!**/*.example.json
+!**/examples/**/*.json
 !**/pyrightconfig.json
 !**/tsconfig.json
 # Config/credential YAML (not CI workflows)
@@ -143,11 +146,19 @@ application*.yaml
 # Credentials and secrets
 credentials.json
 secrets.json
-*credentials*
-*secrets*
-# Exception: redact_secrets.py is source code, not a secret
+*credentials*.json
+*secrets*.json
+*secret*.json
+*credential*.json
+# Exception: redact helper is source code, not a secret file
 !**/redact_secrets.py
-*password*
+# Password dumps / connection notes (not source files already tracked)
+*password*.json
+*password*.txt
+*password*.csv
+*passwords*
+*.connectionstrings
+connectionstring*.json
 *.pem
 *.key
 *.pfx
@@ -160,6 +171,22 @@ access_tokens/
 # MSAL / Azure auth cache (if created in repo or cwd)
 .azure_token_cache.json
 .azure_token_cache_token.json
+msal_token_cache.json
+msal_cache.json
+**/token_cache.json
+**/adal_token_cache.json
+
+# App profile dir (servers, passwords, saved DB targets) — live copy is ~/.azure_migration_tool/
+.azure_migration_tool/
+**/saved_database_inventory.json
+**/input_history.json
+**/prerequisite_profiles.json
+**/prerequisite_blob_presets.json
+**/environment_profiles.json
+**/org_settings.json
+**/local_backup_settings.json
+**/mi_pitr_session_cache.json
+**/run_history.json
 
 # Azure / app settings (often contain connection strings and keys)
 local.settings.json
@@ -193,6 +220,8 @@ validation_output/
 *.xls
 reports/
 export/
+**/database_users_export/
+database_users_export/
 schema_validate_*.csv
 data_validate_*.csv
 
@@ -220,6 +249,15 @@ tmp/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Downloaded / extracted third-party tool bundles (large; not source)
+_tools/
+**/mariadb_client/
+**/mariadb-10.*/
+**/extracted/mariadb*/
+*.msi
+!azure_migration_tool/installer/**/*.md
+!docs/**
 
 # JDBC drivers — not committed; build fetches into drivers/ before compile (see build_exe.py)
 # Local dev: run installer/download_db2_jdbc.ps1 once, or python build_exe.py (auto-fetch).
@@ -253,5 +291,7 @@ projects/
 docs/ado/
 azure_migration_tool/test_blob_auth_methods.py
 /azure_migration_tool/schema_compare_output
-db-esurvey-uat.ASPstate_PreProd-20260521-1107route66-qa-eus2-mi-02.313a5ac3664e.database.windows.net.demo5.sql
-db-esurvey-uat.ASPstate_PreProd-20260521-1137route66-qa-eus2-mi-02.313a5ac3664e.database.windows.net.demo6.sql
+# Ad-hoc SQL dumps / host-specific scripts (often contain server names)
+*.database.windows.net*.sql
+*.database.windows.net/
+**/schema_compare_output/

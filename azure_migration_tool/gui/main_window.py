@@ -274,6 +274,10 @@ class MainWindow:
         tools_menu.add_command(label="Install database driver...", command=self._install_odbc_driver)
         tools_menu.add_command(label="Prerequisites (multi-DB)...", command=self._open_prerequisites_tool)
         tools_menu.add_command(
+            label="Database users (multi-DB)...",
+            command=self._open_database_users_tool,
+        )
+        tools_menu.add_command(
             label="Transaction CDC sync...",
             command=self._open_transaction_cdc_sync,
         )
@@ -396,6 +400,14 @@ class MainWindow:
             "azure_migration_tool.gui.tabs.prerequisites_tool_tab",
             "PrerequisitesToolTab",
             "Prerequisites (multi-DB)",
+        )
+
+    def _open_database_users_tool(self):
+        """Extract database users/roles from SQL Server, Azure MI, and DB2."""
+        self._open_tool_window(
+            "azure_migration_tool.gui.tabs.database_users_tool_tab",
+            "DatabaseUsersToolTab",
+            "Database users (multi-DB)",
         )
 
     def _open_transaction_cdc_sync(self):

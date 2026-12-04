@@ -6,6 +6,7 @@ Database utility functions for GUI.
 
 import pyodbc
 import logging
+import threading
 from typing import List, Optional, Union
 import sys
 from pathlib import Path
@@ -326,26 +327,22 @@ def connect_with_msal_cache(
             if not driver:
                 raise RuntimeError("No SQL Server ODBC driver found")
     
-    # Try to use connect_to_database if available (uses token cache for entra_mfa so same session for Validate)
+    # Prefer connect_to_database — full silent cache, broker, and Azure CLI fallbacks (do not swallow errors).
     if connect_to_database:
-        try:
-            temp_logger = logging.getLogger(__name__)
-            temp_logger.setLevel(logging.WARNING)
-            return connect_to_database(
-                server=server,
-                db=database,
-                user=user,
-                driver=driver,
-                auth=auth,
-                password=password,
-                timeout=timeout,
-                logger=temp_logger
-            )
-        except Exception:
-            # If connect_to_database fails, fall through to manual connection
-            pass
-    
-    # Fallback: manual connection with MSAL token support
+        temp_logger = logging.getLogger(__name__)
+        temp_logger.setLevel(logging.WARNING)
+        return connect_to_database(
+            server=server,
+            db=database,
+            user=user,
+            driver=driver,
+            auth=auth,
+            password=password,
+            timeout=timeout,
+            logger=temp_logger,
+        )
+
+    # Fallback only when connect_to_database is unavailable
     # TrustServerCertificate=yes for Windows auth (on-prem SQL Server often has untrusted certs)
     driver_str = "{" + driver + "}"
     trust_cert = "yes" if (auth or "").strip().lower() == "windows" else "no"
@@ -416,52 +413,32 @@ def connect_with_msal_cache(
         raise ValueError(f"Unknown auth type: {auth}")
 
 
-def list_databases(
+_TOKEN_AUTHS_NEED_UI = frozenset({"entra_mfa", "azure_cli", "device_code", "entra_password"})
+
+
+def _list_databases_impl(
     server: str,
     auth: str,
     user: str,
     password: Optional[str],
-    timeout: int = 10
+    timeout: int,
 ) -> List[str]:
-    """
-    List all databases on a SQL Server.
-    
-    Args:
-        server: Server name/address
-        auth: Authentication type (entra_mfa, entra_password, sql, windows)
-        user: Username (required for entra_mfa, entra_password, sql)
-        password: Password (required for entra_password, sql)
-        timeout: Connection timeout in seconds
-    
-    Returns:
-        List of database names
-    
-    Raises:
-        Exception: If connection fails
-    """
+    """Core list-databases logic (must run on Tk main thread for Entra interactive auth)."""
     try:
         from src.utils.sql_server_name import validate_sql_server_name
     except ImportError:
         from azure_migration_tool.src.utils.sql_server_name import validate_sql_server_name
 
     server = validate_sql_server_name(server)
+    auth = (auth or "").strip().lower()
 
-    # Connect to master database to list all databases
     try:
-        # Try to use the utility function
         if connect_to_database:
-            # Get logger
-            import logging
             temp_logger = logging.getLogger(__name__)
-            temp_logger.setLevel(logging.WARNING)  # Suppress info messages
-            
-            # Pick driver
+            temp_logger.setLevel(logging.WARNING)
             if pick_sql_driver:
                 driver = pick_sql_driver(temp_logger)
-            elif pick_driver_legacy:
-                driver = pick_driver_legacy(temp_logger)
             else:
-                # Fallback: try to find driver manually
                 drivers = pyodbc.drivers()
                 preferred = [
                     "ODBC Driver 18 for SQL Server",
@@ -480,87 +457,69 @@ def list_databases(
                             break
                 if not driver:
                     raise RuntimeError("No SQL Server ODBC driver found")
-            
-            # Connect to master database
             conn = connect_to_database(
                 server=server,
-                db="master",  # Connect to master to list all databases
+                db="master",
                 user=user,
                 driver=driver,
                 auth=auth,
                 password=password,
                 timeout=timeout,
-                logger=temp_logger
+                logger=temp_logger,
             )
         else:
-            # Fallback: use pyodbc directly with MSAL token support
-            # Pick driver
-            drivers = pyodbc.drivers()
-            preferred = [
-                "ODBC Driver 18 for SQL Server",
-                "ODBC Driver 17 for SQL Server",
-                "ODBC Driver 13 for SQL Server",
-            ]
-            driver = None
-            for name in preferred:
-                if name in drivers:
-                    driver = name
-                    break
-            if not driver:
-                for d in drivers:
-                    if "SQL Server" in d:
-                        driver = d
-                        break
-            if not driver:
-                raise RuntimeError("No SQL Server ODBC driver found")
-            
-            # Build connection string (TrustServerCertificate=yes for Windows auth - on-prem often has untrusted certs)
-            driver_str = "{" + driver + "}"
-            trust_cert = "yes" if (auth or "").strip().lower() == "windows" else "no"
-            base = f"Driver={driver_str};Server={server};Database=master;Encrypt=yes;TrustServerCertificate={trust_cert};"
-            
-            if auth == "entra_mfa":
-                # Use cached token when available so same session as List DBs / first connection
-                try:
-                    access_token = _get_cached_token_for_mfa(user, refresh_if_expiring_soon=True)
-                    if access_token:
-                        token_bytes = access_token.encode('utf-16-le')
-                        token_struct = struct.pack(f"<I{len(token_bytes)}s", len(token_bytes), token_bytes)
-                        conn = pyodbc.connect(base, timeout=timeout, attrs_before={1256: token_struct})
-                    else:
-                        conn_str = base + f"UID={user};Authentication=ActiveDirectoryInteractive;"
-                        conn = pyodbc.connect(conn_str, timeout=timeout)
-                except Exception:
-                    conn_str = base + f"UID={user};Authentication=ActiveDirectoryInteractive;"
-                    conn = pyodbc.connect(conn_str, timeout=timeout)
-            elif auth == "entra_password":
-                conn_str = base + f"UID={user};PWD={password};Authentication=ActiveDirectoryPassword;"
-                conn = pyodbc.connect(conn_str, timeout=timeout)
-            elif auth == "sql":
-                conn_str = base + f"UID={user};PWD={password};"
-                conn = pyodbc.connect(conn_str, timeout=timeout)
-            elif auth == "windows":
-                conn_str = base + "Trusted_Connection=yes;"
-                conn = pyodbc.connect(conn_str, timeout=timeout)
-            else:
-                raise ValueError(f"Unknown auth type: {auth}")
-        
+            conn = connect_with_msal_cache(
+                server=server,
+                database="master",
+                auth=auth,
+                user=user,
+                password=password,
+                timeout=timeout,
+            )
         try:
             cursor = conn.cursor()
-            # Query to list all databases (excluding system databases)
-            cursor.execute("""
-                SELECT name 
-                FROM sys.databases 
+            cursor.execute(
+                """
+                SELECT name
+                FROM sys.databases
                 WHERE name NOT IN ('master', 'tempdb', 'model', 'msdb')
                 ORDER BY name
-            """)
-            
-            databases = [row[0] for row in cursor.fetchall()]
-            return databases
-            
+            """
+            )
+            return [row[0] for row in cursor.fetchall()]
         finally:
             conn.close()
-            
     except Exception as e:
         logger.error(f"Error listing databases from {server}: {e}")
         raise
+
+
+def list_databases(
+    server: str,
+    auth: str,
+    user: str,
+    password: Optional[str],
+    timeout: int = 10,
+    tk_root=None,
+) -> List[str]:
+    """List all databases on a SQL Server (uses shared connect_to_database token cache)."""
+    auth_l = (auth or "").strip().lower()
+    needs_ui = auth_l in _TOKEN_AUTHS_NEED_UI
+
+    def _run() -> List[str]:
+        return _list_databases_impl(server, auth_l, user, password, timeout)
+
+    if tk_root is not None and needs_ui:
+        try:
+            from gui.utils.tk_main_thread import run_on_main_thread
+        except ImportError:
+            from azure_migration_tool.gui.utils.tk_main_thread import run_on_main_thread
+        return run_on_main_thread(tk_root, _run, timeout=float(timeout) + 180.0)
+
+    if needs_ui and threading.current_thread() is not threading.main_thread():
+        logger.warning(
+            "list_databases(%s): Entra auth from a background thread can break token cache; "
+            "pass tk_root=your Toplevel/Frame.",
+            auth_l,
+        )
+    return _run()

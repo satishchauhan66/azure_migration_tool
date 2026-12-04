@@ -792,7 +792,8 @@ class ConnectionWidget:
                         auth=auth,
                         user=user,
                         password=password if password else None,
-                        timeout=10
+                        timeout=10,
+                        tk_root=self.frame.winfo_toplevel(),
                     )
                     
                     print(f"DEBUG: Found {len(databases)} databases: {databases}")

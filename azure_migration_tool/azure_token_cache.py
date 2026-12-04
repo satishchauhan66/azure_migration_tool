@@ -548,6 +548,11 @@ class AzureTokenCache:
             expires_in = int((self._cached_token.get("expires_on", 0) - time.time()) / 60)
             if expires_in > 5:
                 return self._cached_token.get("access_token")
+            refreshed = self._refresh_token_silent(username, tenant_id, force_refresh=False)
+            if refreshed:
+                return refreshed
+            if expires_in > 0:
+                return self._cached_token.get("access_token")
         return self._refresh_token_silent(username, tenant_id, force_refresh=False)
 
     def force_refresh(self, username: str, tenant_id: Optional[str] = None) -> Optional[str]:
@@ -744,7 +749,18 @@ def get_cached_token_silent(
     tenant_id: Optional[str] = None,
     cache_file: Optional[str] = None,
 ) -> Optional[str]:
-    """Silent-only token accessor (no browser prompt). Returns None if nothing is cached."""
+    """Silent-only SQL token (no prompt): Azure CLI session, broker cache, then MSAL disk cache."""
+    cli = get_token_via_azure_cli()
+    if cli:
+        return cli
+
+    key = (username or None, tenant_id or None)
+    now = time.time()
+    with _broker_lock:
+        hit = _broker_token_cache.get(key)
+        if hit is not None and now < hit[0] - _TOKEN_EXPIRY_BUFFER_SECONDS:
+            return hit[1]
+
     global _token_cache
 
     if _token_cache is None:

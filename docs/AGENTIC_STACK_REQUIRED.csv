@@ -1,0 +1,111 @@
+category,tool_framework_api,status,required_for_task,why_important
+agent_protocol,Model Context Protocol (MCP),present,Cursor and external agents calling migration tools,Standard contract so agents discover and invoke amt_* tools without custom GUI automation
+agent_protocol,MCP Python SDK (mcp>=2.0),present,Run mcp_server and GUI auto-start MCP on :7823,Required library to expose worker and playbook operations to agents
+agent_protocol,MCP stdio transport,present,Local Cursor MCP server integration, Lets IDE agents run validate/run jobs from the dev machine securely over stdio
+agent_protocol,MCP Streamable HTTP (local :7823),present,GUI-attached agents while desktop app is open,Same tools over HTTP when the app is running without separate MCP install
+agent_protocol,Microsoft Entra ID auth for remote MCP (OAuth 2.0),missing,Hosted MCP in Azure for team-wide agents,Prevents anonymous remote tool execution; ties agent access to corporate identity
+agent_protocol,MCP resources (Azure Blob paths / job artifacts),missing,Agents reading job results and blob paths without re-uploading context,Reduces token use and errors by pointing agents at canonical run outputs
+agent_protocol,MCP prompts / elicitation,missing,Guided agent flows (environment pick approve restore),Gives consistent instructions so agents do not skip validation or HITL steps
+agent_runtime,Headless worker CLI (python -m azure_migration_tool.worker),present,CI/CD and scripts running backup→blob→restore without GUI,Same pipeline as GUI for unattended bulk database migrations
+agent_runtime,Declarative JSON playbooks (amt_run_playbook),present,Multi-step agent flows (resolve→prepare→run→brief),Lets agents run repeatable migration playbooks without writing Python
+agent_runtime,Job CSV/Excel import (amt_import_job_spreadsheet),present,Bulk database lists from PM/spreadsheet handoffs,Matches how migration waves are planned in Excel today
+agent_runtime,Environment profile resolver (amt_resolve_environment),present,Map db22q/uat hostnames to MI and blob settings,Stops agents from targeting wrong environment storage or MI
+agent_runtime,Migration brief export (amt_export_migration_brief),present,Post-run summary for agents tickets and stakeholders,Structured outcome for Slack/ADO updates after long runs
+agent_runtime,Local run history (amt_list_run_history),partial,AgentOps dashboard and agent retry decisions,Agents need prior run status; today only partial local history
+agent_runtime,Azure AI Agent Service,missing,Managed agent runtime with tools and threads in Azure,Enterprise-hosted agents with Entra RBAC instead of only local Cursor
+agent_runtime,Semantic Kernel (Python),missing,Orchestrate LLM + MCP tools + Azure SDK in code,Microsoft-aligned orchestration layer for custom agent logic on Azure
+agent_runtime,Azure Logic Apps (agent orchestration / connectors),missing,Notify retry on failure integrate ITSM without code,Low-code wiring for agent outcomes to Slack Teams ServiceNow
+agent_runtime,Azure Data Factory Master Pipeline (orchestration),partial,Large data load after restore via existing ADF tab,Already used for table loads; agents should trigger same path safely
+llm_api,Azure OpenAI Service (chat + embeddings),missing,Natural-language job building triage of errors runbooks,Agents need an approved Azure LLM to plan and explain migration steps
+llm_api,Azure AI Foundry (model deployment + evaluation),missing,Govern model versions and eval agent prompts before prod,Infra-controlled model lifecycle for regulated migrations
+llm_api,Azure OpenAI Assistants / Responses API,missing,Stateful agent threads with tool calling,Supports longer autonomous sessions with memory and tools
+application_api,Azure API Management (REST OpenAPI front door),missing,External agents and pipelines submit jobs over HTTPS,Single secured entry with rate limits JWT and audit for agent traffic
+application_api,Azure Functions (HTTP triggers Python v2),missing,Lightweight HTTP handlers for validate/trigger worker,Serverless hooks without keeping a Windows GUI online
+application_api,Azure Container Apps (HTTP + scale-to-zero worker),missing,Always-available MCP/worker in Azure for the team,Hosts headless worker where jump box is not always on
+application_api,Azure Event Grid (job completed / failed webhooks),missing,Push events to Logic Apps Slack Functions when runs finish,Agents and ops react immediately without polling local logs
+application_api,Azure Web PubSub or SignalR Service (live progress),missing,Stream backup/restore percent to agent UI or dashboard,Long MI restores need live progress beyond batch JSON at end
+application_api,Idempotent job submission contract (APIM + correlation id),missing,Safe retries when agents duplicate submit requests,Prevents double restore or double upload on agent retry
+async_orchestration,Azure Service Bus (queues / topics),missing,Queue many DB jobs decouple agent from long worker,Handles migration waves without blocking the agent thread
+async_orchestration,Azure Event Grid (event routing),missing,Route migration lifecycle events to subscribers,Fan-out one job-done event to Slack ADO and monitoring
+async_orchestration,Azure Queue Storage,missing,Simple durable queue for worker jobs,Minimal Azure queue when Service Bus is overkill
+async_orchestration,Azure Durable Functions (long-running migration steps),missing,Checkpoint multi-hour backup upload restore chains,Survives timeouts and restarts for very long migrations
+async_orchestration,Azure Logic Apps (retry / notify / ticket),missing,Auto-retry notify on failure open ADO work item,Operational automation around agent-triggered runs
+async_orchestration,Azure Data Factory pipeline triggers (existing ADF path),partial,Agent-triggered data copy after schema restore,Reuses proven ADF load path instead of new agent-only ETL
+observability,Azure Monitor OpenTelemetry distro (Python),missing,Unified traces from worker MCP and Azure SDK calls,Find where agent-triggered runs fail across SQL blob and ARM
+observability,Application Insights (telemetry + dependencies),missing,Agent and worker exceptions metrics dependencies,Production debugging when agents run at scale in Azure
+observability,Azure Log Analytics (KQL runbooks / dashboards),missing,Ops dashboards on migration success rate duration,Infra and leads query all agent runs in one workspace
+observability,Azure Monitor Action Groups (alert on failed runs),missing,Page/email when agent job fails or SLA missed,Critical for unattended agent migrations
+observability,Microsoft Entra sign-in logs (agent service principal audit),partial,Prove which identity ran ARM blob or SQL actions,Compliance and forensics for headless agents
+observability,Distributed trace correlation (operation_Id / traceparent),partial,Link MCP call → worker → AzCopy → SQL restore,End-to-end trace across one agent-initiated migration
+knowledge_rag,Azure AI Search (vector + hybrid retrieval),missing,Answer how do I fix OS error 5 from indexed docs,Agents retrieve HEADLESS_WORKER and playbook content accurately
+knowledge_rag,Azure OpenAI text-embedding models,missing,Embed runbooks and past migration briefs for search,Grounds agent answers in your org's migration knowledge
+knowledge_rag,Azure Cosmos DB (vector search on migration metadata),missing,Store per-DB run outcomes for agent recall,Agents avoid repeating failed approaches per database
+knowledge_rag,Indexed runbooks (playbooks + HEADLESS_WORKER docs),missing,RAG corpus for support and autonomous triage,Without index agents hallucinate Azure SQL restore steps
+identity_auth,Microsoft Entra ID (interactive MFA — users),present,Human operators and GUI MCP sign-in to Azure,Already required for Azure SQL MI and blob OAuth paths
+identity_auth,MSAL Python,present,Token acquisition in app and ADF Key Vault flows,Library layer for Entra auth in the toolkit
+identity_auth,azure-identity (DefaultAzureCredential),present,Blob SDK AzCopy prep ARM calls from worker,Single credential chain for agents on Azure hosts
+identity_auth,azure-identity-broker (Windows WAM),present,SSMS-style MFA on Windows jump box,Satisfies Conditional Access for interactive migration engineers
+identity_auth,Entra ID app registration (service principal — headless agents),partial,Unattended agent worker in CI or Container Apps,No human MFA on every scheduled agent run
+identity_auth,User-assigned Managed Identity (Container Apps / VM worker),missing,Passwordless access to Storage Key Vault from hosted worker,Infra-granted identity without secrets in agent config
+identity_auth,System-assigned Managed Identity (Azure Functions / ACA),missing,Same as above for Functions-based agent APIs,Automatic identity per app resource in Azure
+identity_auth,Entra workload identity federation (Azure DevOps / GitHub OIDC),missing,Pipeline agents trigger migrations without long-lived secrets,Federated CI is standard for secure agent automation
+identity_auth,Azure Key Vault references (secrets for agents),partial,Store ADF control DB and Slack tokens for agents,Central secret rotation; agents read via MI not flat files
+identity_auth,Microsoft Graph API (Teams / email notifications),missing,Post migration brief to Teams channel,Stakeholder visibility when agents finish overnight runs
+mcp_tools_app,amt_validate_job,present,Pre-flight before agent executes bulk job,Catches missing UNC blob or env before hours-long backup
+mcp_tools_app,amt_run_bulk_job_json (backup → blob → restore),present,Core agent action for database wave migration,Primary autonomous path documented in HEADLESS_WORKER
+mcp_tools_app,amt_prepare_job_payload,present,Show merged defaults before run,Agents see effective job and avoid wrong MI/storage
+mcp_tools_app,amt_list_playbooks / amt_run_playbook,present,Run qa-pilot validate-only pipelines,Standard multi-step flows without custom agent code
+mcp_tools_app,amt_run_full_migration (schema + data orchestration),missing,Agent-driven full migration tab equivalent,Today agents only bulk backup path not full schema+data pipeline
+mcp_tools_app,amt_run_schema_validation,missing,Agent proves schema match after restore,Closes loop for autonomous cutover decisions
+mcp_tools_app,amt_run_data_validation,missing,Agent proves row counts after load,Required before agents declare migration success
+mcp_tools_app,amt_run_legacy_db2_validation,missing,Agent DB2→Azure validation workflows,Extends agent scope to legacy compare paths
+mcp_tools_app,amt_trigger_adf_pipeline,missing,Agent starts ADF load after restore,Hooks agent into existing ADF Master Pipeline path
+mcp_tools_app,amt_mi_pitr_restore (ARM),missing,Agent MI point-in-time restore operations,Disaster recovery and staging clones via ARM not GUI only
+mcp_tools_app,amt_list_sql_databases / amt_test_connection,missing,Agent discovers sources and tests ODBC,Prevents jobs built with wrong server or dead connectivity
+mcp_tools_app,amt_check_azure_rbac_preflight (Blob Data roles / MI identity),missing,Agent detects missing Storage Blob Data roles early,Reduces failed restores with OS error 5 after long backup
+mcp_tools_app,amt_cancel_running_job,missing,Agent stops runaway backup or restore,Safety valve for autonomous operations
+mcp_tools_app,amt_get_job_status (async poll),missing,Agent polls long MI restore without blocking,Essential when restore exceeds MCP HTTP timeout
+mcp_tools_app,amt_entra_approval_gate (HITL before restore),missing,Require approver before RESTORE FROM URL,Prevents autonomous agents from overwriting production
+azure_data_plane,Azure Blob Storage (azure-storage-blob SDK),present,Staging .bak files for MI restore,Core landing zone for backup→restore agent pipeline
+azure_data_plane,AzCopy v10 (Entra / SAS upload),present,Parallel upload of local/UNC backups to blob,Faster than single-thread SDK for large striped backups
+azure_data_plane,Azure CLI (az login / azcopy login),partial,Entra auth for AzCopy in MI blob mode,Worker bulk upload often needs azcopy login sync
+azure_data_plane,Azure SQL Database / Managed Instance (ODBC 17/18 pyodbc),present,Connect restore validate migrate targets,All SQL agent operations depend on ODBC reachability
+azure_data_plane,Azure SQL RESTORE FROM URL / BACKUP TO URL,missing,Platform-native URL backup/restore in agent path,Some flows still GUI-only; agents need same SQL capabilities
+azure_data_plane,Azure Data Factory Copy / pipeline run API,partial,Agent-triggered table copy after skeleton schema,Existing data migration method in the app
+azure_data_plane,Azure Databricks Jobs API (complex transform path),missing,Heavy transform validation outside SQL engine,Optional for complex DB2/Azure transforms at scale
+azure_control_plane,azure-mgmt-subscription,present,Browse Azure storage accounts in org setup,Management plane for storage picker and keys
+azure_control_plane,azure-mgmt-storage,present,List containers account keys for connection string mode,Setup wizard and Browse Azure dialog
+azure_control_plane,azure-mgmt-datafactory,present,Trigger and monitor ADF pipelines from app,Data migration tab and future agent ADF tool
+azure_control_plane,azure-mgmt-sql (managedInstances / databases),partial,MI PITR and managed DB ARM operations,Full agent MI automation needs complete SQL RP client
+azure_control_plane,azure-keyvault-secrets,present,Load ADF and control DB secrets in experiments,Agents should use same vault pattern for config
+azure_control_plane,Azure Resource Manager REST (SQL MI PITR),present,Point-in-time restore between MIs,ARM bearer token path already in mi_pitr_restore
+azure_control_plane,Microsoft.Sql/managedInstances/databases ARM API,present,Create/restore MI databases via API,Backend for MI PITR agent tool
+azure_control_plane,Microsoft.Storage/storageAccounts ARM API,present,Storage account metadata and IAM context,Supports browse and RBAC troubleshooting
+azure_control_plane,Microsoft.DataFactory/factories/pipelines ARM API,partial,CreateRun pipeline status for agents,Agent needs same permissions as ADF tab operators
+azure_control_plane,Microsoft.Authorization/roleAssignments (RBAC automation),missing,Agent or pipeline grants Blob Data roles to MI,Automates fix for MI identity missing Reader on storage
+azure_network,Azure Private Link (SQL MI + Storage),missing,Agent worker in VNet reaching MI and blob privately,Required in locked-down estates without public endpoints
+azure_network,Azure Virtual Network integration (Container Apps / Functions),missing,Hosted agent reaches Private Link SQL/storage,Network path for cloud-hosted MCP worker
+azure_network,ExpressRoute / VPN (on-prem SQL to Azure),partial,Source backup and agent jump box to Azure,Connectivity for hybrid migration agent scenarios
+integration_api,Azure DevOps Pipelines REST API,missing,Agent opens pipeline or work item on migration event,Ties autonomous runs to enterprise delivery tracking
+integration_api,Azure DevOps Work Items API,missing,Create/update migration tasks from agent brief,PM visibility when agents complete or fail waves
+integration_api,Microsoft Teams (incoming webhook / Graph),missing,Notify channel on job complete/fail,Same role as Slack for Microsoft shops
+integration_api,Slack Web API / incoming webhook,missing,Post agent migration status and brief to Slack,Your requested channel for agent ops alerts and handoff
+integration_api,Azure Service Bus → Logic Apps → ITSM connector,partial,Route failures to ticketing without custom code,Standard pattern for agent failure escalation
+integration_api,ServiceNow Azure Logic Apps connector,optional,Enterprise incident on failed agent restore,Optional if ServiceNow is ITSM standard
+governance_safety,Azure Policy (storage / SQL / MI guardrails),missing,Block agent jobs against non-compliant storage/MI,Prevents agents targeting wrong subscription or HNS accounts
+governance_safety,Microsoft Defender for Cloud recommendations,missing,Surface insecure agent worker or storage config,Security baseline for new agent hosting resources
+governance_safety,Azure Key Vault + soft delete / purge protection,partial,Protect secrets used by headless agents,Prevents accidental secret loss during agent rollout
+governance_safety,Microsoft Purview (data lineage / classification),optional,Lineage from agent migration runs,Optional compliance for regulated data moves
+governance_safety,Immutable Azure Storage (audit log retention),missing,Tamper-evident log of agent-triggered restores,Audit trail for who/what agent restored which DB
+governance_safety,Entra Conditional Access (agent + human separation),partial,Separate policies for human vs service principal agents,Stops conflating engineer MFA with automation identity
+hosting_deployment,Windows jump box (GUI + local MCP — current),present,Engineer-driven and Cursor MCP on :7823,Current model; not 24/7 for full team agent access
+hosting_deployment,Azure Container Apps Jobs (scheduled bulk worker),missing,Nightly agent-scheduled backup waves,Run worker on timer without always-on VM
+hosting_deployment,Azure Container Apps (always-on MCP HTTP),missing,Team-wide remote MCP endpoint in Azure,Replaces single-user GUI MCP for agentic team use
+hosting_deployment,Azure Functions Premium (Durable orchestration),missing,Serverless durable migration orchestration,Alternative to ACA for event-driven agent workflows
+hosting_deployment,Azure Virtual Machine (SSIS-style persistent worker),optional,Dedicated Windows worker with ODBC near SQL,When Container Apps cannot host ODBC/SMB UNC paths
+hosting_deployment,Bicep modules (MI + Storage + ACA + APIM + Entra app),missing,Repeatable infra for agent hosting stack,Infra team deploys consistent agent platform
+hosting_deployment,Azure Resource Manager deployment stacks,optional,Lifecycle manage agent resource sets,Optional ops pattern for env-specific agent stacks
+data_formats,Worker job JSON (JOB_PAYLOAD.md),present,Contract between agents and worker,Single payload shape for MCP CLI and spreadsheets
+data_formats,JSON Schema validation (Azure Schema Registry or local),missing,Reject invalid agent-built jobs at API edge,Stops malformed jobs before touching production SQL
+data_formats,CloudEvents on Azure Event Grid,missing,Standard event shape for Slack Logic Apps subscribers,Interoperable job lifecycle events for integrations
+data_formats,Azure Data Factory pipeline parameters JSON,partial,Agent passes table list and connection params to ADF,Same parameter contract as manual ADF triggers

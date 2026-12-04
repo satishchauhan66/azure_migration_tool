@@ -157,6 +157,15 @@ def normalize_column_name(col_name: str) -> Optional[str]:
         "dest_managed_instance": [
             "dest managed instance", "dest_managed_instance", "target mi", "target_managed_instance",
         ],
+        "platform": [
+            "platform", "engine", "db engine", "database platform", "db_platform",
+        ],
+        "azure_mi": [
+            "azure mi", "azure_mi", "managed instance", "is_managed_instance", "target mi",
+        ],
+        "include_db2_groups": [
+            "include db2 groups", "include_db2_groups", "db2 groups",
+        ],
     }
     
     for key, possible_names in column_mapping.items():
@@ -258,7 +267,8 @@ def _configs_from_dataframe(
                     elif key in ["truncate_dest", "delete_dest", "restore_tables", "restore_programmables",
                                 "restore_constraints", "restore_indexes", "skip_backup", "skip_migration", "skip_restore",
                                 "disable_fk", "disable_indexes", "disable_triggers", "skip_completed", "resume_enabled",
-                                "verify_after_copy", "enable_chunking", "dest_managed_instance", "target_managed_instance"]:
+                                "verify_after_copy", "enable_chunking", "dest_managed_instance", "target_managed_instance",
+                                "azure_mi", "include_db2_groups"]:
                         val_lower = val_str.lower()
                         config[key] = val_lower in ['true', 'yes', '1', 'y', 't']
                     else:
@@ -486,6 +496,22 @@ def create_sample_excel(template_type: str, output_path: Optional[str] = None) -
             "Destination Authentication": ["entra_mfa", "entra_mfa"],
             "Destination User": ["user@domain.com", "user@domain.com"],
             "Destination Password": ["", ""],
+        }
+    elif template_type == "database_users":
+        data = {
+            "Row Label": ["Prod-MI-AppDB", "OnPrem-SQL-Finance", "DB2-Legacy"],
+            "Platform": ["azure_mi", "sqlserver", "db2"],
+            "Source Server": [
+                "myinstance.public.abc123.database.windows.net",
+                "sql-prod.corp.local",
+                "db2-host.corp.local",
+            ],
+            "Source Database": ["AppDB", "Finance", "SAMPLE"],
+            "Source Authentication": ["entra_mfa", "windows", "sql"],
+            "Source User": ["you@contoso.com", "", "db2inst1"],
+            "Source Password": ["", "sql_password_if_needed", "db2_password"],
+            "Source Port": ["", "", "50000"],
+            "Include DB2 Groups": ["", "", "yes"],
         }
     else:
         raise ValueError(f"Unknown template type: {template_type}")

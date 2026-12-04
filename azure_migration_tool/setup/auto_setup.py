@@ -73,6 +73,13 @@ def get_exe_dir() -> Path:
         return Path(__file__).parent.parent.parent
 
 
+def get_app_package_dir() -> Path:
+    """azure_migration_tool package root (source) or exe dir (frozen)."""
+    if getattr(sys, 'frozen', False):
+        return Path(sys.executable).parent
+    return Path(__file__).parent.parent
+
+
 class DependencyChecker:
     """Check and install dependencies automatically."""
     
@@ -94,10 +101,13 @@ class DependencyChecker:
         """Check if Java 11+ is available."""
         # First check bundled Java (in exe directory or _MEIPASS)
         exe_dir = get_exe_dir()
+        app_pkg = get_app_package_dir()
         bundled_locations = [
             exe_dir / 'java' / 'bin' / 'java.exe',  # Portable/Installer layout
             exe_dir / 'bundle' / 'java' / 'bin' / 'java.exe',
             self.bundled_dir / 'bundle' / 'java' / 'bin' / 'java.exe',
+            app_pkg / 'installer' / 'java' / 'bin' / 'java.exe',
+            app_pkg / 'java' / 'bin' / 'java.exe',
             self.app_data / 'java' / 'bin' / 'java.exe',
         ]
         

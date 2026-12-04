@@ -727,6 +727,73 @@ def ensure_db2_jdbc_driver(logger: Optional[logging.Logger] = None) -> Optional[
     return None
 
 
+def _ensure_java_for_db2_jdbc(logger: Optional[logging.Logger] = None) -> Tuple[bool, str]:
+    """Locate Java (bundled or system) and set JAVA_HOME for JPype."""
+    try:
+        from setup.auto_setup import DependencyChecker
+
+        ok, msg = DependencyChecker().check_java()
+    except Exception as exc:
+        ok, msg = False, str(exc)
+    if logger:
+        if ok:
+            logger.info("DB2 JDBC Java: %s", msg)
+        else:
+            logger.warning("DB2 JDBC Java not ready: %s", msg)
+    return ok, msg
+
+
+def _jpype_jvm_path() -> Optional[str]:
+    """Prefer JVM next to JAVA_HOME (bundled installer Java or user JDK)."""
+    java_home = (os.environ.get("JAVA_HOME") or "").strip()
+    if not java_home:
+        return None
+    candidates = [
+        Path(java_home) / "bin" / "server" / "jvm.dll",
+        Path(java_home) / "jre" / "bin" / "server" / "jvm.dll",
+        Path(java_home) / "lib" / "server" / "libjvm.so",
+        Path(java_home) / "lib" / "server" / "libjvm.dylib",
+    ]
+    for path in candidates:
+        if path.is_file():
+            return str(path)
+    return None
+
+
+def connect_to_db2_resilient(
+    host: str,
+    port: int,
+    database: str,
+    user: str,
+    password: str,
+    timeout: int = 30,
+    logger: Optional[logging.Logger] = None,
+):
+    """
+    Connect to DB2: JDBC first (bundled db2jcc4.jar), then ODBC fallback.
+    Matches the rest of the GUI (Legacy validation, connection tests).
+    """
+    errors: List[str] = []
+    try:
+        return connect_to_db2_jdbc(
+            host, port, database, user, password, timeout=timeout, logger=logger
+        )
+    except Exception as exc:
+        errors.append(f"JDBC: {exc}")
+    try:
+        return connect_to_db2(
+            host, port, database, user, password, timeout=timeout, logger=logger
+        )
+    except Exception as exc:
+        errors.append(f"ODBC: {exc}")
+    raise RuntimeError(
+        "DB2 connection failed (tried JDBC then ODBC).\n\n"
+        + "\n\n".join(errors)
+        + "\n\nFor JDBC: bundled db2jcc4.jar + Java 11+ (installer can bundle Java). "
+        "For ODBC: install IBM DB2 ODBC driver."
+    )
+
+
 def connect_to_db2_jdbc(
     host: str,
     port: int,
@@ -789,12 +856,33 @@ def connect_to_db2_jdbc(
         logger.debug(f"JDBC URL: {jdbc_url}")
         logger.debug(f"Connecting as user: {user}")
 
+    java_ok, java_msg = _ensure_java_for_db2_jdbc(logger)
+    if not java_ok:
+        raise RuntimeError(
+            f"Java 11+ is required for DB2 JDBC. {java_msg} "
+            "Run the installer with Java bundled, or set JAVA_HOME."
+        )
+
+    path_for_cp = jar_path.replace("\\", "/")
+    if " " in path_for_cp:
+        classpath_arg = f'-Djava.class.path="{path_for_cp}"'
+    else:
+        classpath_arg = f"-Djava.class.path={path_for_cp}"
+
     try:
-        # Start JVM if not already started
         if not jpype.isJVMStarted():
             if logger:
                 logger.debug("Starting JVM...")
-            jpype.startJVM(classpath=[jar_path])
+            jvm_path = _jpype_jvm_path() or jpype.getDefaultJVMPath()
+            jpype.startJVM(jvm_path, classpath_arg)
+        try:
+            jpype.JClass("com.ibm.db2.jcc.DB2Driver")
+        except (TypeError, Exception) as driver_err:
+            raise RuntimeError(
+                "The Java runtime started without the DB2 JDBC driver on its classpath. "
+                "Restart the application (do not open Legacy DB2 tools first in the same session), "
+                "or set DB2_JDBC_DRIVER_PATH to db2jcc4.jar before launch."
+            ) from driver_err
 
         # Connect
         if logger:
