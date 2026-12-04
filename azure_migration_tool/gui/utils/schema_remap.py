@@ -88,6 +88,7 @@ def resolve_src_dest_table(
     table_spec: str,
     *,
     src_is_db2: bool = False,
+    src_db_type: str = "",
     default_src_schema: str = "",
     remap_enabled: bool = False,
     remap_from: str = "",
@@ -117,6 +118,13 @@ def resolve_src_dest_table(
     if not name:
         raise ValueError(f"Invalid table spec: {table_spec!r}")
 
+    try:
+        from gui.utils.db_types import source_requires_explicit_schema
+    except ImportError:
+        from azure_migration_tool.gui.utils.db_types import source_requires_explicit_schema
+
+    src_non_sqlserver = src_is_db2 or source_requires_explicit_schema(src_db_type)
+
     rf = (remap_from or "").strip()
     rt = ((remap_to or "").strip() or "dbo")
     default_src = (default_src_schema or "").strip()
@@ -128,18 +136,17 @@ def resolve_src_dest_table(
 
     # Bare name: never default DB2 source to dbo (SQL Server convention).
     if not schema_explicit:
-        if src_is_db2:
+        if src_non_sqlserver:
             src_schema = default_src or rf
             if not src_schema:
                 raise ValueError(
-                    "DB2 table name requires a schema. Enter SCHEMA.TABLE, set Source Schema, "
+                    "Table name requires a schema. Enter SCHEMA.TABLE, set Source Schema, "
                     "or enable schema remap (source schema -> dbo)."
                 )
         else:
             src_schema = default_src or "dbo"
-    # Explicit dbo on a DB2 source is almost always Azure naming — reverse to real schema.
     elif (
-        src_is_db2
+        src_non_sqlserver
         and entered_schema.upper() == "DBO"
         and (default_src or (remap_on and rf))
     ):

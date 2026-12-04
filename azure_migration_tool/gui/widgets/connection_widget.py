@@ -20,6 +20,7 @@ from gui.utils.server_config import (
     get_server_display_names, get_server_config
 )
 from gui.utils.database_utils import list_databases
+from gui.utils.db_types import is_mysql_db_type, is_db2_db_type, default_port_for_db_type
 try:
     from src.utils.sql_server_name import sanitize_sql_server_name, validate_sql_server_name
 except ImportError:
@@ -49,8 +50,19 @@ except ImportError:
             return lambda: None
 
 # User-friendly display labels (internal value -> display text)
-DB_TYPE_DISPLAY = {"sqlserver": "SQL Server / Azure SQL", "db2": "IBM DB2"}
+DB_TYPE_DISPLAY = {
+    "sqlserver": "SQL Server / Azure SQL",
+    "db2": "IBM DB2",
+    "mysql": "MySQL",
+    "mariadb": "MariaDB",
+}
 DB_TYPE_TO_INTERNAL = {v: k for k, v in DB_TYPE_DISPLAY.items()}
+
+MYSQL_AUTH_DISPLAY = {
+    "sql": "SQL login",
+    "windows": "Windows login (Kerberos/GSSAPI)",
+}
+MYSQL_AUTH_TO_INTERNAL = {v: k for k, v in MYSQL_AUTH_DISPLAY.items()}
 AUTH_DISPLAY = {
     "entra_mfa": "Microsoft account (with MFA)",
     "azure_cli": "Azure CLI (az login)",
@@ -305,7 +317,10 @@ class ConnectionWidget:
     def _on_auth_combo_selected(self, event=None):
         """When user selects auth from combo, store internal value."""
         display = self._auth_display_var.get()
-        internal = AUTH_TO_INTERNAL.get(display)
+        if is_mysql_db_type(self.db_type_var.get()):
+            internal = MYSQL_AUTH_TO_INTERNAL.get(display)
+        else:
+            internal = AUTH_TO_INTERNAL.get(display)
         if internal is not None:
             self.auth_var.set(internal)
         self._update_auth_visibility()
@@ -313,7 +328,10 @@ class ConnectionWidget:
     def _sync_auth_display(self, *args):
         """Keep auth combo display in sync when auth_var is set from outside."""
         internal = self.auth_var.get()
-        self._auth_display_var.set(AUTH_DISPLAY.get(internal, internal))
+        if is_mysql_db_type(self.db_type_var.get()):
+            self._auth_display_var.set(MYSQL_AUTH_DISPLAY.get(internal, internal))
+        else:
+            self._auth_display_var.set(AUTH_DISPLAY.get(internal, internal))
         self._update_auth_visibility()
     
     def _on_db_type_changed(self, event=None):
@@ -322,15 +340,19 @@ class ConnectionWidget:
         self._update_port_visibility()
         self._update_schema_visibility()
         self._update_auth_visibility()
+        self.port_var.set(str(default_port_for_db_type(db_type)))
         # Update server label and clear values for fresh start
         if db_type == "db2":
             self.server_label.config(text="Host:")
-            # Clear and set placeholder for DB2
             self.db_var.set("")
             self.db_combo['values'] = []
-            # Set auth to basic (DB2 doesn't use Azure auth)
             self.auth_var.set("sql")
             self._auth_display_var.set(AUTH_DISPLAY.get("sql", "sql"))
+        elif is_mysql_db_type(db_type):
+            self.server_label.config(text="Host:")
+            self.db_combo['values'] = []
+            self.auth_var.set("sql")
+            self._auth_display_var.set(MYSQL_AUTH_DISPLAY.get("sql", "sql"))
         else:
             self.server_label.config(text="Server:")
             self.auth_var.set("entra_mfa")
@@ -339,7 +361,7 @@ class ConnectionWidget:
     def _update_port_visibility(self):
         """Show/hide port field based on database type."""
         db_type = self.db_type_var.get()
-        if db_type == "db2":
+        if db_type == "db2" or is_mysql_db_type(db_type):
             self.port_label.grid()
             self.port_entry.grid()
         else:
@@ -350,23 +372,34 @@ class ConnectionWidget:
         """Show/hide schema field based on database type."""
         db_type = self.db_type_var.get()
         if db_type == "db2":
+            self.schema_label.config(text="Schema (e.g. user ID):")
             self.schema_label.grid()
-            self.schema_combo.master.grid()  # schema_frame
+            self.schema_combo.master.grid()
+        elif is_mysql_db_type(db_type):
+            self.schema_label.config(text="Schema filter (optional):")
+            self.schema_label.grid()
+            self.schema_combo.master.grid()
         else:
             self.schema_label.grid_remove()
-            self.schema_combo.master.grid_remove()  # schema_frame
+            self.schema_combo.master.grid_remove()
     
     def _on_schema_dropdown_open(self):
         """Called when schema dropdown is opened."""
         # Only refresh if we have a valid connection
-        if self.db_type_var.get() == "db2" and self.db_var.get():
+        db_type = self.db_type_var.get()
+        if (db_type == "db2" or is_mysql_db_type(db_type)) and self.db_var.get():
             self._refresh_schemas()
     
     def _refresh_schemas(self):
-        """Load schemas from DB2 database."""
+        """Load schemas from DB2 or MySQL/MariaDB."""
         db_type = self.db_type_var.get()
-        if db_type != "db2":
-            return
+        if db_type == "db2":
+            self._refresh_schemas_db2()
+        elif is_mysql_db_type(db_type):
+            self._refresh_schemas_mysql()
+
+    def _refresh_schemas_db2(self):
+        db_type = "db2"
         
         server = (self.server_var.get() or "").strip()
         port = (self.port_var.get() or "50000").strip()
@@ -431,6 +464,69 @@ class ConnectionWidget:
                 self.frame.after(0, show_error)
         
         threading.Thread(target=load_schemas, daemon=True).start()
+
+    def _refresh_schemas_mysql(self):
+        server = (self.server_var.get() or "").strip()
+        port = (self.port_var.get() or "3306").strip()
+        database = (self.db_var.get() or "").strip()
+        user = (self.user_var.get() or "").strip()
+        password = (self.password_var.get() or "").strip()
+        auth = (self.auth_var.get() or "sql").strip()
+
+        if not all([server, user]) and auth != "windows":
+            messagebox.showwarning("Warning", "Please fill in Host and User first.")
+            return
+
+        current_schema = self.schema_var.get()
+        self.schema_var.set("Loading schemas...")
+
+        def load_schemas():
+            try:
+                from gui.utils.mysql_connection import connect_to_mysql_mariadb
+
+                conn = connect_to_mysql_mariadb(
+                    host=server,
+                    port=int(port),
+                    database=database,
+                    user=user,
+                    password=password,
+                    auth=auth,
+                    timeout=30,
+                )
+                cur = conn.cursor()
+                cur.execute(
+                    """
+                    SELECT SCHEMA_NAME FROM information_schema.SCHEMATA
+                    WHERE SCHEMA_NAME NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys')
+                    ORDER BY SCHEMA_NAME
+                    """
+                )
+                schemas = [str(row[0]).strip() for row in cur.fetchall()]
+                cur.close()
+                conn.close()
+
+                def update_ui():
+                    self._record_input_history_success()
+                    self._schema_full_values = tuple(schemas or [])
+                    self.schema_combo["values"] = self._schema_full_values
+                    if current_schema and current_schema in schemas:
+                        self.schema_var.set(current_schema)
+                    elif database and database in schemas:
+                        self.schema_var.set(database)
+                    elif schemas:
+                        self.schema_var.set(schemas[0])
+                    else:
+                        self.schema_var.set("")
+
+                self.frame.after(0, update_ui)
+            except Exception as e:
+                def show_error():
+                    self.schema_var.set(current_schema if current_schema else "")
+                    messagebox.showerror("Error", f"Failed to load schemas: {e}")
+
+                self.frame.after(0, show_error)
+
+        threading.Thread(target=load_schemas, daemon=True).start()
     
     def _update_auth_visibility(self):
         """Show/hide auth and user/password fields based on database type and auth."""
@@ -441,7 +537,6 @@ class ConnectionWidget:
         db_type = self.db_type_var.get()
         auth = (self.auth_var.get() or "").strip()
         if db_type == "db2":
-            # DB2 doesn't use auth types like SQL Server; always show User/Password
             self.auth_label.grid_remove()
             self.auth_combo.grid_remove()
             self.user_label.grid()
@@ -449,7 +544,31 @@ class ConnectionWidget:
             self.password_label.grid()
             self.password_entry.grid()
             self.windows_auth_hint.grid_remove()
+        elif is_mysql_db_type(db_type):
+            self.auth_label.grid()
+            self.auth_combo.grid()
+            self.auth_combo.configure(values=list(MYSQL_AUTH_DISPLAY.values()))
+            internal = MYSQL_AUTH_TO_INTERNAL.get(self._auth_display_var.get()) or auth
+            if internal not in MYSQL_AUTH_DISPLAY:
+                self.auth_var.set("sql")
+                self._auth_display_var.set(MYSQL_AUTH_DISPLAY["sql"])
+            if auth == "windows":
+                self.user_label.grid()
+                self.user_combo.grid()
+                self.password_label.grid_remove()
+                self.password_entry.grid_remove()
+                self.windows_auth_hint.config(
+                    text="Uses Windows/Kerberos when the server supports GSSAPI authentication"
+                )
+                self.windows_auth_hint.grid()
+            else:
+                self.windows_auth_hint.grid_remove()
+                self.user_label.grid()
+                self.user_combo.grid()
+                self.password_label.grid()
+                self.password_entry.grid()
         else:
+            self.auth_combo.configure(values=list(AUTH_DISPLAY.values()))
             self.auth_label.grid()
             self.auth_combo.grid()
             if auth == "windows":
@@ -567,26 +686,35 @@ class ConnectionWidget:
             self.user_var.set(user)
             self.password_var.set(password)
             
-            # Set DB2-specific fields
             if db_type == "db2":
                 self.port_var.set(port if port else "50000")
                 self.db_var.set(database)
                 self.schema_var.set(schema)
-                # Add database to dropdown values if it exists
                 if database:
-                    self.db_combo['values'] = [database]
-                # Add schema to dropdown values if it exists
+                    self.db_combo["values"] = [database]
                 if schema:
-                    self.schema_combo['values'] = [schema]
+                    self.schema_combo["values"] = [schema]
+            elif is_mysql_db_type(db_type):
+                self.port_var.set(port if port else "3306")
+                self.db_var.set(database)
+                self.schema_var.set(schema)
+                if database:
+                    self.db_combo["values"] = [database]
+                if schema:
+                    self.schema_combo["values"] = [schema]
             else:
-                # Clear database list for SQL Server (will be populated when clicked)
-                self.db_combo['values'] = []
+                self.db_combo["values"] = []
                 self.db_var.set("")
             self._record_input_history_success()
             print(f"DEBUG: Loaded saved server config - Server: '{server}', Auth: '{auth}', User: '{user}', DB Type: '{db_type}', Database: '{database}', Schema: '{schema}'")
     
     def _on_server_focus_out(self, event=None):
         """Normalize server text when the user leaves the field (trim, strip tcp:/port)."""
+        if is_mysql_db_type(self.db_type_var.get()) or is_db2_db_type(self.db_type_var.get()):
+            raw = (self.server_var.get() or "").strip()
+            if raw != (self.server_var.get() or ""):
+                self.server_var.set(raw)
+            return
         raw = self.server_var.get() or ""
         cleaned = sanitize_sql_server_name(raw)
         if cleaned != raw:
@@ -599,6 +727,14 @@ class ConnectionWidget:
         db_type = self.db_type_var.get()
         server = (self.server_var.get() or "").strip()
         
+        if is_mysql_db_type(db_type):
+            if server:
+                try:
+                    self._refresh_databases()
+                except Exception:
+                    pass
+            return
+
         # For DB2, show helpful message - databases need to be entered manually
         if db_type == "db2":
             messagebox.showinfo(
@@ -629,13 +765,18 @@ class ConnectionWidget:
         """Connect to server and populate database list."""
         # Get values and ensure they're not empty
         db_type = self.db_type_var.get()
-        server = sanitize_sql_server_name(self.server_var.get() or "")
-        if server != (self.server_var.get() or ""):
+        raw_server = self.server_var.get() or ""
+        if is_mysql_db_type(db_type) or is_db2_db_type(db_type):
+            server = raw_server.strip()
+        else:
+            server = sanitize_sql_server_name(raw_server)
+        if server != raw_server:
             self.server_var.set(server)
         auth = (self.auth_var.get() or "entra_mfa").strip()
         user = (self.user_var.get() or "").strip()
         password = (self.password_var.get() or "").strip()
-        port = (self.port_var.get() or "50000").strip()
+        default_port = str(default_port_for_db_type(db_type))
+        port = (self.port_var.get() or default_port).strip()
         
         print(f"DEBUG: Refreshing databases - Type: {db_type}, Server: '{server}', Auth: '{auth}', User: '{user}'")
         
@@ -643,8 +784,20 @@ class ConnectionWidget:
             messagebox.showwarning("Warning", "Please enter a server/host name first.")
             return
         
-        # For DB2, validate port and credentials
-        if db_type == "db2":
+        if is_mysql_db_type(db_type):
+            try:
+                int(port)
+            except ValueError:
+                messagebox.showerror("Error", f"Invalid port number: '{port}'.")
+                return
+            if auth != "windows":
+                if not user:
+                    messagebox.showwarning("Warning", "User is required for MySQL/MariaDB SQL login.")
+                    return
+                if not password:
+                    messagebox.showwarning("Warning", "Password is required for MySQL/MariaDB SQL login.")
+                    return
+        elif db_type == "db2":
             try:
                 port_int = int(port)
                 if port_int <= 0:
@@ -660,7 +813,7 @@ class ConnectionWidget:
             if not password:
                 messagebox.showwarning("Warning", "Password is required for DB2 connection.")
                 return
-        else:
+        elif not is_mysql_db_type(db_type):
             try:
                 server = validate_sql_server_name(server)
                 if server != (self.server_var.get() or ""):
@@ -784,6 +937,18 @@ class ConnectionWidget:
                         # Connection failed
                         full_error = f"DB2 connection failed:\n\n{error_msg}\n\nPlease check the database name, host, port, and credentials."
                         self.frame.after(0, lambda: self._show_database_error(full_error, current_db))
+                elif is_mysql_db_type(db_type):
+                    from gui.utils.mysql_connection import list_mysql_databases
+
+                    databases = list_mysql_databases(
+                        host=server,
+                        port=int(port),
+                        user=user,
+                        password=password,
+                        auth=auth,
+                        timeout=10,
+                    )
+                    self.frame.after(0, lambda: self._update_database_list(databases, current_db))
                 else:
                     # SQL Server
                     print(f"DEBUG: Attempting to list databases from {server}...")
@@ -919,13 +1084,19 @@ class ConnectionWidget:
             messagebox.showwarning("Warning", "Please enter a server name.")
             return
         
-        # Validation for DB2
         if db_type == "db2":
             if not user:
                 messagebox.showwarning("Warning", "User is required for DB2 connection.")
                 return
             if not password:
                 messagebox.showwarning("Warning", "Password is required for DB2 connection.")
+                return
+        elif is_mysql_db_type(db_type):
+            if auth not in ("windows",) and not user:
+                messagebox.showwarning("Warning", "User is required for MySQL/MariaDB SQL login.")
+                return
+            if auth not in ("windows",) and not password:
+                messagebox.showwarning("Warning", "Password is required for MySQL/MariaDB SQL login.")
                 return
         else:
             # SQL Server validation
@@ -941,6 +1112,8 @@ class ConnectionWidget:
         from tkinter import simpledialog
         if db_type == "db2":
             default_name = f"{server}:{port} - {database}" if database else f"{server}:{port} (DB2)"
+        elif is_mysql_db_type(db_type):
+            default_name = f"{server}:{port} - {database}" if database else f"{server}:{port} ({db_type})"
         else:
             default_name = f"{server} ({auth})"
         

@@ -14,6 +14,11 @@ import logging
 from typing import List, Tuple, Optional, Any, Dict
 from dataclasses import dataclass
 
+try:
+    from gui.utils.db_types import is_mysql_db_type
+except ImportError:
+    from azure_migration_tool.gui.utils.db_types import is_mysql_db_type
+
 
 def _py_str(val: Any) -> str:
     """Convert a cursor value to Python str (handles JDBC/Java types)."""
@@ -634,12 +639,33 @@ def get_tables_query(db_type: str, schema: Optional[str] = None) -> Tuple[str, L
     Get the SQL query and parameters to list tables.
     
     Args:
-        db_type: 'sqlserver' or 'db2'
+        db_type: 'sqlserver', 'db2', 'mysql', or 'mariadb'
         schema: Optional schema to filter
         
     Returns:
         Tuple of (sql_query, parameters)
     """
+    if is_mysql_db_type(db_type):
+        if schema:
+            return (
+                """
+                SELECT TABLE_SCHEMA, TABLE_NAME
+                FROM information_schema.TABLES
+                WHERE TABLE_TYPE = 'BASE TABLE' AND TABLE_SCHEMA = %s
+                ORDER BY TABLE_SCHEMA, TABLE_NAME
+                """,
+                [schema],
+            )
+        return (
+            """
+            SELECT TABLE_SCHEMA, TABLE_NAME
+            FROM information_schema.TABLES
+            WHERE TABLE_TYPE = 'BASE TABLE'
+              AND TABLE_SCHEMA NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys')
+            ORDER BY TABLE_SCHEMA, TABLE_NAME
+            """,
+            [],
+        )
     if db_type == 'db2':
         if schema:
             return ("""
@@ -669,13 +695,23 @@ def get_columns_query(db_type: str, schema: str, table_name: str) -> Tuple[str, 
     Get the SQL query and parameters to list columns for a table.
     
     Args:
-        db_type: 'sqlserver' or 'db2'
+        db_type: 'sqlserver', 'db2', 'mysql', or 'mariadb'
         schema: Schema name
         table_name: Table name
         
     Returns:
         Tuple of (sql_query, parameters)
     """
+    if is_mysql_db_type(db_type):
+        return (
+            """
+            SELECT COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH, IS_NULLABLE
+            FROM information_schema.COLUMNS
+            WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s
+            ORDER BY ORDINAL_POSITION
+            """,
+            [schema, table_name],
+        )
     if db_type == 'db2':
         return ("""
             SELECT COLNAME, TYPENAME, LENGTH, 
@@ -698,13 +734,21 @@ def get_table_exists_query(db_type: str, schema: str, table_name: str) -> Tuple[
     Get the SQL query to check if a table exists.
     
     Args:
-        db_type: 'sqlserver' or 'db2'
+        db_type: 'sqlserver', 'db2', 'mysql', or 'mariadb'
         schema: Schema name
         table_name: Table name
         
     Returns:
         Tuple of (sql_query, parameters)
     """
+    if is_mysql_db_type(db_type):
+        return (
+            """
+            SELECT COUNT(*) FROM information_schema.TABLES
+            WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s AND TABLE_TYPE = 'BASE TABLE'
+            """,
+            [schema, table_name],
+        )
     if db_type == 'db2':
         return ("""
             SELECT COUNT(*) FROM SYSCAT.TABLES 
@@ -715,6 +759,19 @@ def get_table_exists_query(db_type: str, schema: str, table_name: str) -> Tuple[
             SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES 
             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
         """, [schema, table_name])
+
+
+def _execute_query(cursor, db_type: str, sql: str, params: List) -> None:
+    if is_mysql_db_type(db_type):
+        if params:
+            cursor.execute(sql, tuple(params))
+        else:
+            cursor.execute(sql)
+        return
+    if params:
+        cursor.execute(sql, params)
+    else:
+        cursor.execute(sql)
 
 
 def fetch_tables_generic(cursor, db_type: str, schema: Optional[str] = None) -> List[Tuple[str, str]]:
@@ -730,11 +787,8 @@ def fetch_tables_generic(cursor, db_type: str, schema: Optional[str] = None) -> 
         List of (schema_name, table_name) tuples
     """
     sql, params = get_tables_query(db_type, schema)
-    if params:
-        cursor.execute(sql, params)
-    else:
-        cursor.execute(sql)
-    
+    _execute_query(cursor, db_type, sql, params)
+
     tables = []
     for row in cursor.fetchall():
         schema_name = _py_str(row[0])
@@ -757,7 +811,7 @@ def fetch_columns_generic(cursor, db_type: str, schema: str, table_name: str) ->
         List of column dictionaries with name, type, length, nullable
     """
     sql, params = get_columns_query(db_type, schema, table_name)
-    cursor.execute(sql, params)
+    _execute_query(cursor, db_type, sql, params)
     
     columns = []
     for row in cursor.fetchall():
@@ -786,6 +840,136 @@ def table_exists_generic(cursor, db_type: str, schema: str, table_name: str) -> 
         True if table exists, False otherwise
     """
     sql, params = get_table_exists_query(db_type, schema, table_name)
-    cursor.execute(sql, params)
+    _execute_query(cursor, db_type, sql, params)
     result = cursor.fetchone()
     return result[0] > 0 if result else False
+
+
+def fetch_indexes_generic(
+    cursor,
+    db_type: str,
+    schema_filter: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Fetch secondary indexes (not PK / unique constraints) with ordered key columns.
+
+    Each item: schema, table, name, type, is_unique, is_primary, columns.
+    """
+    index_columns: Dict[str, Dict[str, Any]] = {}
+
+    if is_mysql_db_type(db_type):
+        if schema_filter:
+            sql = """
+                SELECT TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, NON_UNIQUE, INDEX_TYPE,
+                       COLUMN_NAME, SEQ_IN_INDEX
+                FROM information_schema.STATISTICS
+                WHERE TABLE_SCHEMA = %s AND INDEX_NAME <> 'PRIMARY'
+                ORDER BY TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX
+            """
+            params: List[Any] = [schema_filter]
+        else:
+            sql = """
+                SELECT TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, NON_UNIQUE, INDEX_TYPE,
+                       COLUMN_NAME, SEQ_IN_INDEX
+                FROM information_schema.STATISTICS
+                WHERE TABLE_SCHEMA NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys')
+                  AND INDEX_NAME <> 'PRIMARY'
+                ORDER BY TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX
+            """
+            params = []
+        _execute_query(cursor, db_type, sql, params)
+        for row in cursor.fetchall():
+            schema = _py_str(row[0])
+            table = _py_str(row[1])
+            iname = _py_str(row[2])
+            key = f"{schema}.{table}.{iname}"
+            if key not in index_columns:
+                index_columns[key] = {
+                    "schema": schema,
+                    "table": table,
+                    "name": iname,
+                    "type": _py_str(row[4]) or "INDEX",
+                    "is_unique": int(row[3]) == 0 if row[3] is not None else False,
+                    "is_primary": False,
+                    "columns": [],
+                }
+            col = _py_str(row[5])
+            if col and col not in index_columns[key]["columns"]:
+                index_columns[key]["columns"].append(col)
+        return list(index_columns.values())
+
+    if db_type == "db2":
+        if schema_filter:
+            sql = """
+                SELECT i.INDSCHEMA, i.TABNAME, i.INDNAME,
+                       CASE WHEN i.INDEXTYPE = 'CLUS' THEN 'CLUSTERED' ELSE 'NONCLUSTERED' END,
+                       CASE WHEN i.UNIQUERULE = 'U' OR i.UNIQUERULE = 'P' THEN 1 ELSE 0 END,
+                       0,
+                       COALESCE(ic.COLNAME, '')
+                FROM SYSCAT.INDEXES i
+                LEFT JOIN SYSCAT.INDEXCOLUSE ic
+                  ON i.INDSCHEMA = ic.INDSCHEMA AND i.INDNAME = ic.INDNAME
+                WHERE i.INDSCHEMA = ? AND i.UNIQUERULE <> 'P'
+                ORDER BY i.INDSCHEMA, i.TABNAME, i.INDNAME, ic.COLSEQ
+            """
+            params = [schema_filter]
+        else:
+            sql = """
+                SELECT i.INDSCHEMA, i.TABNAME, i.INDNAME,
+                       CASE WHEN i.INDEXTYPE = 'CLUS' THEN 'CLUSTERED' ELSE 'NONCLUSTERED' END,
+                       CASE WHEN i.UNIQUERULE = 'U' THEN 1 ELSE 0 END,
+                       0,
+                       COALESCE(ic.COLNAME, '')
+                FROM SYSCAT.INDEXES i
+                LEFT JOIN SYSCAT.INDEXCOLUSE ic
+                  ON i.INDSCHEMA = ic.INDSCHEMA AND i.INDNAME = ic.INDNAME
+                WHERE i.INDSCHEMA NOT LIKE 'SYS%' AND i.UNIQUERULE <> 'P'
+                ORDER BY i.INDSCHEMA, i.TABNAME, i.INDNAME, ic.COLSEQ
+            """
+            params = []
+        _execute_query(cursor, db_type, sql, params)
+        for row in cursor.fetchall():
+            key = f"{_py_str(row[0])}.{_py_str(row[1])}.{_py_str(row[2])}"
+            if key not in index_columns:
+                index_columns[key] = {
+                    "schema": _py_str(row[0]),
+                    "table": _py_str(row[1]),
+                    "name": _py_str(row[2]),
+                    "type": _py_str(row[3]),
+                    "is_unique": bool(row[4]),
+                    "is_primary": False,
+                    "columns": [],
+                }
+            col = _py_str(row[6])
+            if col and col not in index_columns[key]["columns"]:
+                index_columns[key]["columns"].append(col)
+        return list(index_columns.values())
+
+    sql = """
+        SELECT s.name, t.name, i.name, i.type_desc, i.is_unique, i.is_primary_key, c.name
+        FROM sys.indexes i
+        INNER JOIN sys.tables t ON i.object_id = t.object_id
+        INNER JOIN sys.schemas s ON t.schema_id = s.schema_id
+        LEFT JOIN sys.index_columns ic
+          ON i.object_id = ic.object_id AND i.index_id = ic.index_id AND ic.is_included_column = 0
+        LEFT JOIN sys.columns c ON ic.object_id = c.object_id AND ic.column_id = c.column_id
+        WHERE i.type > 0 AND i.is_primary_key = 0 AND i.is_unique_constraint = 0 AND t.is_ms_shipped = 0
+        ORDER BY s.name, t.name, i.name, ic.key_ordinal
+    """
+    _execute_query(cursor, db_type, sql, [])
+    for row in cursor.fetchall():
+        key = f"{_py_str(row[0])}.{_py_str(row[1])}.{_py_str(row[2])}"
+        if key not in index_columns:
+            index_columns[key] = {
+                "schema": _py_str(row[0]),
+                "table": _py_str(row[1]),
+                "name": _py_str(row[2]),
+                "type": _py_str(row[3]),
+                "is_unique": bool(row[4]),
+                "is_primary": bool(row[5]),
+                "columns": [],
+            }
+        col = _py_str(row[6])
+        if col and col not in index_columns[key]["columns"]:
+            index_columns[key]["columns"].append(col)
+    return list(index_columns.values())

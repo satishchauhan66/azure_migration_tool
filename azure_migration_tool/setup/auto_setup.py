@@ -381,6 +381,53 @@ class DependencyChecker:
     # Install Missing Dependencies
     # =========================================================================
     
+    def check_mysql_connectors(self) -> Tuple[bool, str]:
+        """Check mariadb / pymysql for MySQL and MariaDB connection tabs."""
+        has_maria = False
+        has_py = False
+        try:
+            import mariadb  # noqa: F401
+
+            has_maria = True
+        except ImportError:
+            pass
+        try:
+            import pymysql  # noqa: F401
+
+            has_py = True
+        except ImportError:
+            pass
+        if has_maria or has_py:
+            parts = []
+            if has_maria:
+                import mariadb
+
+                parts.append(f"mariadb {mariadb.__version__}")
+            if has_py:
+                import pymysql
+
+                parts.append(f"pymysql {pymysql.__version__}")
+            return True, ", ".join(parts)
+        return False, "mariadb/pymysql not installed"
+
+    def install_mysql_connectors(self) -> Tuple[bool, str]:
+        """pip install mariadb and pymysql into the running interpreter."""
+        py = sys.executable
+        try:
+            result = _run_silent(
+                [py, "-m", "pip", "install", "mariadb", "pymysql", "-q"],
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            if result.returncode == 0:
+                return True, "installed"
+            return False, (result.stderr or result.stdout or "pip failed")[:500]
+        except subprocess.TimeoutExpired:
+            return False, "pip timed out"
+        except Exception as e:
+            return False, str(e)
+
     def install_pyspark(self, progress_callback=None) -> Tuple[bool, str]:
         """Install PySpark using pip."""
         def report(msg):
@@ -444,6 +491,18 @@ class DependencyChecker:
         else:
             report(f"ODBC Driver: OK ({odbc_msg})")
         
+        mysql_ok, mysql_msg = self.check_mysql_connectors()
+        if not mysql_ok:
+            report("Installing MySQL/MariaDB Python drivers (mariadb, pymysql)...")
+            success, msg = self.install_mysql_connectors()
+            if success:
+                report("MySQL/MariaDB drivers: Installed successfully")
+            else:
+                report(f"MySQL/MariaDB drivers: {msg}")
+                all_ok = False
+        else:
+            report(f"MySQL/MariaDB drivers: OK ({mysql_msg})")
+
         # Check and install PySpark
         pyspark_ok, pyspark_msg = self.check_pyspark()
         if not pyspark_ok:
@@ -607,6 +666,13 @@ class DependencyChecker:
             optional_notes.append(
                 "BCP: not installed (Data Migration > BCP will install from bundled MSI, "
                 "or use the full Setup installer with BCP tools)"
+            )
+
+        mysql_ok, mysql_msg = self.check_mysql_connectors()
+        if not mysql_ok:
+            optional_notes.append(
+                f"MySQL/MariaDB: {mysql_msg} (use Tools > Check Dependencies > Install, "
+                f"or: {sys.executable} -m pip install mariadb pymysql)"
             )
 
         # Java & JDBC are only needed for DB2 source connections.

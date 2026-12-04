@@ -213,7 +213,7 @@ def connect_to_any_database(
         auth: Authentication type (for SQL Server: entra_mfa, entra_password, sql, windows)
         user: Username
         password: Password
-        db_type: Database type - "sqlserver" or "db2"
+        db_type: Database type - "sqlserver", "db2", "mysql", or "mariadb"
         port: Port number (used for DB2, default 50000)
         driver: ODBC driver name (auto-detected if not provided)
         timeout: Connection timeout in seconds
@@ -224,7 +224,25 @@ def connect_to_any_database(
     Raises:
         Exception: If connection fails
     """
-    if db_type == "db2":
+    db_type_l = (db_type or "sqlserver").strip().lower()
+    if db_type_l in ("mysql", "mariadb"):
+        try:
+            from gui.utils.mysql_connection import connect_to_mysql_mariadb
+        except ImportError:
+            from azure_migration_tool.gui.utils.mysql_connection import connect_to_mysql_mariadb
+
+        return connect_to_mysql_mariadb(
+            host=server,
+            port=int(port) if port else 3306,
+            database=database,
+            user=user,
+            password=password,
+            auth=auth,
+            timeout=timeout,
+            logger_obj=logger,
+        )
+
+    if db_type_l == "db2":
         # Use DB2 JDBC connection
         if connect_to_db2_jdbc is not None:
             # Use external implementation if available

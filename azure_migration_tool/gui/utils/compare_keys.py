@@ -56,6 +56,32 @@ def fetch_sqlserver_column_names(cursor, schema: str, table: str) -> List[str]:
     return [str(row[0]) for row in cursor.fetchall()]
 
 
+def fetch_mysql_column_names(cursor, schema: str, table: str) -> List[str]:
+    cursor.execute(
+        """
+        SELECT COLUMN_NAME
+        FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s
+        ORDER BY ORDINAL_POSITION
+        """,
+        (schema, table),
+    )
+    return [str(row[0]) for row in cursor.fetchall()]
+
+
+def fetch_mysql_pk_columns(cursor, schema: str, table: str) -> List[str]:
+    cursor.execute(
+        """
+        SELECT COLUMN_NAME
+        FROM information_schema.KEY_COLUMN_USAGE
+        WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s AND CONSTRAINT_NAME = 'PRIMARY'
+        ORDER BY ORDINAL_POSITION
+        """,
+        (schema, table),
+    )
+    return [str(row[0]) for row in cursor.fetchall()]
+
+
 def fetch_db2_column_names(cursor, schema: str, table: str) -> List[str]:
     cursor.execute(
         """

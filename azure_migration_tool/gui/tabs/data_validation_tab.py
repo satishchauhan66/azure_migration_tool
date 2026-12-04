@@ -19,6 +19,8 @@ sys.path.insert(0, str(parent_dir))
 
 from gui.utils.excel_utils import read_excel_file, create_sample_excel
 from gui.utils.database_utils import connect_with_msal_cache, connect_to_any_database
+from gui.utils.db_types import is_mysql_db_type, is_sqlserver_db_type, default_port_for_db_type, mysql_table_ref
+from gui.utils.db2_schema import fetch_tables_generic
 from gui.utils.canvas_mousewheel import bind_canvas_vertical_scroll
 from gui.utils.schema_remap import physical_dest_schema_table, resolve_src_dest_table
 from gui.utils.compare_keys import (
@@ -30,6 +32,8 @@ from gui.utils.compare_keys import (
     fetch_sqlserver_column_names,
     fetch_sqlserver_pk_columns,
     fetch_sqlserver_rows_matching_composite_keys,
+    fetch_mysql_column_names,
+    fetch_mysql_pk_columns,
     format_compare_key_override,
     format_duplicate_key_examples,
     format_key_for_display,
@@ -547,11 +551,19 @@ class DataValidationTab:
             **self._remap_settings(),
         )
 
-    def _resolve_src_dest_table(self, table_spec: str, *, src_is_db2: bool, default_src_schema: str = ""):
+    def _resolve_src_dest_table(
+        self,
+        table_spec: str,
+        *,
+        src_is_db2: bool,
+        src_db_type: str = "",
+        default_src_schema: str = "",
+    ):
         """Resolve source/dest schemas for a user or catalog table name."""
         return resolve_src_dest_table(
             table_spec,
             src_is_db2=src_is_db2,
+            src_db_type=src_db_type or self.src_db_type_var.get(),
             default_src_schema=default_src_schema or "",
             **self._remap_settings(),
         )
@@ -636,9 +648,9 @@ class DataValidationTab:
             try:
                 port = int(float(port_val))
             except (ValueError, TypeError):
-                port = 1433 if db_type == "sqlserver" else 50000
+                port = default_port_for_db_type(db_type)
         else:
-            port = 1433 if db_type == "sqlserver" else int(ui_port or 50000)
+            port = int(ui_port) if str(ui_port or "").strip().isdigit() else default_port_for_db_type(db_type)
         return db_type, port
 
     def _start_validation(self):
@@ -702,7 +714,7 @@ class DataValidationTab:
                     user=self.src_user_var.get(),
                     password=self.src_password_var.get() or None,
                     db_type=self.src_db_type_var.get(),
-                    port=int(self.src_port_var.get() or 50000),
+                    port=int(self.src_port_var.get() or default_port_for_db_type(self.src_db_type_var.get())),
                     timeout=30
                 )
                 self._log(f"[OK] Connected to source: {src_db}", logging.INFO, context)
@@ -716,7 +728,7 @@ class DataValidationTab:
                     user=self.dest_user_var.get(),
                     password=self.dest_password_var.get() or None,
                     db_type=self.dest_db_type_var.get(),
-                    port=int(self.dest_port_var.get() or 50000),
+                    port=int(self.dest_port_var.get() or default_port_for_db_type(self.dest_db_type_var.get())),
                     timeout=30
                 )
                 self._log(f"[OK] Connected to destination: {dest_db}", logging.INFO, context)
@@ -726,8 +738,16 @@ class DataValidationTab:
                 
                 # Get list of tables
                 table_name = self.table_name_var.get().strip()
-                src_is_db2 = self.src_db_type_var.get().lower() == "db2"
-                src_schema = self.src_schema_var.get().strip().upper() if src_is_db2 else None
+                src_db_type_l = (self.src_db_type_var.get() or "sqlserver").strip().lower()
+                src_is_db2 = src_db_type_l == "db2"
+                src_is_mysql = is_mysql_db_type(src_db_type_l)
+                if src_is_db2:
+                    src_schema = self.src_schema_var.get().strip().upper() or None
+                elif src_is_mysql:
+                    sch = self.src_schema_var.get().strip()
+                    src_schema = sch or None
+                else:
+                    src_schema = None
                 
                 if table_name:
                     self._log(f"Using specified table: {table_name}", logging.INFO, context)
@@ -737,7 +757,6 @@ class DataValidationTab:
                     self._log("Querying source database for table list...", logging.INFO, context)
                     
                     if src_is_db2:
-                        # DB2 uses SYSCAT.TABLES
                         if src_schema:
                             src_cur.execute("""
                                 SELECT TABSCHEMA, TABNAME
@@ -752,6 +771,11 @@ class DataValidationTab:
                                 WHERE TYPE = 'T' AND TABSCHEMA NOT LIKE 'SYS%'
                                 ORDER BY TABSCHEMA, TABNAME
                             """)
+                    elif src_is_mysql:
+                        tables = [
+                            f"{s}.{t}"
+                            for s, t in fetch_tables_generic(src_cur, src_db_type_l, src_schema)
+                        ]
                     else:
                         # SQL Server uses INFORMATION_SCHEMA
                         src_cur.execute("""
@@ -760,7 +784,8 @@ class DataValidationTab:
                             WHERE TABLE_TYPE = 'BASE TABLE'
                             ORDER BY TABLE_SCHEMA, TABLE_NAME
                         """)
-                    tables = [f"{str(row[0]).strip()}.{str(row[1]).strip()}" for row in src_cur.fetchall()]
+                    if not src_is_mysql:
+                        tables = [f"{str(row[0]).strip()}.{str(row[1]).strip()}" for row in src_cur.fetchall()]
                     self._log(f"Found {len(tables)} table(s) in source database", logging.INFO, context)
                 
                 self._update_status(f"Validating {len(tables)} table(s)...", "green")
@@ -770,10 +795,12 @@ class DataValidationTab:
                 # Batched fast path: SQL Server to SQL Server — fetch all row counts in 2 queries instead of 2 per table
                 src_counts_batch = {}
                 dest_counts_batch = {}
-                dest_is_sql = (self.dest_db_type_var.get() or "").strip().lower() != "db2"
+                dest_db_type_l = (self.dest_db_type_var.get() or "sqlserver").strip().lower()
+                dest_is_sql = is_sqlserver_db_type(dest_db_type_l) and not is_mysql_db_type(dest_db_type_l)
                 if (
                     not table_name
                     and not src_is_db2
+                    and not src_is_mysql
                     and dest_is_sql
                     and not self.use_exact_count_var.get()
                     and len(tables) >= 1
@@ -833,7 +860,8 @@ class DataValidationTab:
                         schema, name, dest_schema, dest_name = self._resolve_src_dest_table(
                             table,
                             src_is_db2=src_is_db2,
-                            default_src_schema=src_schema or "",
+                            src_db_type=src_db_type_l,
+                            default_src_schema=(src_schema or "") if not src_is_db2 else (src_schema or ""),
                         )
                     except ValueError as resolve_err:
                         self._log(f"  [X] {resolve_err}", logging.ERROR, {**context, "table": table})
@@ -879,9 +907,11 @@ class DataValidationTab:
                         
                         # Build table references based on database type
                         if src_is_db2:
-                            src_table_ref = f'"{schema}"."{name}"'  # DB2 uses double quotes
+                            src_table_ref = f'"{schema}"."{name}"'
+                        elif src_is_mysql:
+                            src_table_ref = mysql_table_ref(schema, name)
                         else:
-                            src_table_ref = f"[{schema}].[{name}]"  # SQL Server uses brackets
+                            src_table_ref = f"[{schema}].[{name}]"
                         
                         # Destination is always SQL Server (schema may differ when remap is enabled)
                         dest_table_ref = f"[{dest_schema}].[{dest_name}]"
@@ -911,6 +941,33 @@ class DataValidationTab:
                             differences = []
                             if self.sample_rows_var.get() and src_count != dest_count:
                                 differences.append(f"Row count difference: {diff}")
+                        elif src_is_mysql:
+                            self._log("  Fast check: information_schema.TABLE_ROWS (source)...", logging.DEBUG, table_context)
+                            src_cur.execute(
+                                """
+                                SELECT TABLE_ROWS FROM information_schema.TABLES
+                                WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s
+                                """,
+                                (schema, name),
+                            )
+                            row = src_cur.fetchone()
+                            src_count_fast = int(row[0]) if row and row[0] is not None else -1
+                            if src_count_fast < 0:
+                                src_cur.execute(f"SELECT COUNT(*) FROM {src_table_ref}")
+                                src_count = src_cur.fetchone()[0]
+                            else:
+                                src_count = src_count_fast
+                            dest_cur.execute("""
+                                SELECT SUM(p.rows)
+                                FROM sys.partitions p
+                                JOIN sys.tables t ON p.object_id = t.object_id
+                                JOIN sys.schemas s ON t.schema_id = s.schema_id
+                                WHERE s.name = ? AND t.name = ? AND p.index_id IN (0,1)
+                            """, (dest_schema, dest_name))
+                            dest_count = int(dest_cur.fetchone()[0] or 0)
+                            status = "Match OK" if src_count == dest_count else "Mismatch"
+                            diff = abs(src_count - dest_count)
+                            differences = [f"Row count difference: {diff}"] if diff else []
                         elif src_is_db2:
                             # FAST MODE FOR DB2: Use SYSCAT.TABLES.CARD (cardinality metadata)
                             self._log(f"  Fast check: Querying SYSCAT.TABLES.CARD for row count (source)...", logging.DEBUG, table_context)
@@ -1553,7 +1610,14 @@ After installation, restart this application.
                     # Get table list
                     table_name = cfg.get("table_name", "").strip() or self.table_name_var.get().strip()
                     src_is_db2 = src_db_type.lower() == "db2"
-                    src_schema_cfg = cfg.get("src_schema", self.src_schema_var.get()).strip().upper() if src_is_db2 else None
+                    src_is_mysql = is_mysql_db_type(src_db_type)
+                    if src_is_db2:
+                        src_schema_cfg = cfg.get("src_schema", self.src_schema_var.get()).strip().upper() or None
+                    elif src_is_mysql:
+                        sch = (cfg.get("src_schema") or self.src_schema_var.get() or "").strip()
+                        src_schema_cfg = sch or None
+                    else:
+                        src_schema_cfg = None
                     
                     if table_name:
                         self._log(f"Using specified table: {table_name}", logging.INFO, context)
@@ -1562,7 +1626,6 @@ After installation, restart this application.
                         self._log("Querying source database for table list...", logging.INFO, context)
                         
                         if src_is_db2:
-                            # DB2 uses SYSCAT.TABLES
                             if src_schema_cfg:
                                 src_cur.execute("""
                                     SELECT TABSCHEMA, TABNAME
@@ -1577,15 +1640,20 @@ After installation, restart this application.
                                     WHERE TYPE = 'T' AND TABSCHEMA NOT LIKE 'SYS%'
                                     ORDER BY TABSCHEMA, TABNAME
                                 """)
+                            tables = [f"{str(row[0]).strip()}.{str(row[1]).strip()}" for row in src_cur.fetchall()]
+                        elif src_is_mysql:
+                            tables = [
+                                f"{s}.{t}"
+                                for s, t in fetch_tables_generic(src_cur, src_db_type.lower(), src_schema_cfg)
+                            ]
                         else:
-                            # SQL Server uses INFORMATION_SCHEMA
                             src_cur.execute("""
                                 SELECT TABLE_SCHEMA, TABLE_NAME
                                 FROM INFORMATION_SCHEMA.TABLES
                                 WHERE TABLE_TYPE = 'BASE TABLE'
                                 ORDER BY TABLE_SCHEMA, TABLE_NAME
                             """)
-                        tables = [f"{str(row[0]).strip()}.{str(row[1]).strip()}" for row in src_cur.fetchall()]
+                            tables = [f"{str(row[0]).strip()}.{str(row[1]).strip()}" for row in src_cur.fetchall()]
                         self._log(f"Found {len(tables)} table(s) in source database", logging.INFO, context)
                         for i, tbl in enumerate(tables[:10], 1):  # Log first 10
                             self._log(f"  Table {i}: {tbl}", logging.DEBUG, context)
@@ -1603,7 +1671,8 @@ After installation, restart this application.
                             schema, name, dest_schema, dest_name = self._resolve_src_dest_table(
                                 table,
                                 src_is_db2=src_is_db2,
-                                default_src_schema=src_schema_cfg or "",
+                                src_db_type=src_db_type.lower(),
+                                default_src_schema=(src_schema_cfg or "") if src_schema_cfg else "",
                             )
                         except ValueError as resolve_err:
                             error_count += 1
@@ -1629,15 +1698,15 @@ After installation, restart this application.
                             
                             # Build table references based on database type
                             if src_is_db2:
-                                src_table_ref = f'"{schema}"."{name}"'  # DB2 uses double quotes
+                                src_table_ref = f'"{schema}"."{name}"'
+                            elif src_is_mysql:
+                                src_table_ref = mysql_table_ref(schema, name)
                             else:
-                                src_table_ref = f"[{schema}].[{name}]"  # SQL Server uses brackets
+                                src_table_ref = f"[{schema}].[{name}]"
                             
-                            # Destination is always SQL Server
                             dest_table_ref = f"[{dest_schema}].[{dest_name}]"
                             
                             if use_exact:
-                                # EXACT MODE: Use direct COUNT(*)
                                 self._log(f"  Executing COUNT(*) on source: {src_table_ref}", logging.DEBUG, table_context)
                                 src_cur.execute(f"SELECT COUNT(*) FROM {src_table_ref}")
                                 src_count = src_cur.fetchone()[0]
@@ -1647,6 +1716,36 @@ After installation, restart this application.
                                 dest_cur.execute(f"SELECT COUNT(*) FROM {dest_table_ref}")
                                 dest_count = dest_cur.fetchone()[0]
                                 self._log(f"  Destination row count: {dest_count:,}", logging.INFO, table_context)
+                            elif src_is_mysql:
+                                src_cur.execute(
+                                    """
+                                    SELECT TABLE_ROWS FROM information_schema.TABLES
+                                    WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s
+                                    """,
+                                    (schema, name),
+                                )
+                                row = src_cur.fetchone()
+                                src_count = (
+                                    int(row[0])
+                                    if row and row[0] is not None
+                                    else -1
+                                )
+                                if src_count < 0:
+                                    src_cur.execute(f"SELECT COUNT(*) FROM {src_table_ref}")
+                                    src_count = src_cur.fetchone()[0]
+                                dest_cur.execute("""
+                                    SELECT SUM(p.rows)
+                                    FROM sys.partitions p
+                                    JOIN sys.tables t ON p.object_id = t.object_id
+                                    JOIN sys.schemas s ON t.schema_id = s.schema_id
+                                    WHERE s.name = ? AND t.name = ? AND p.index_id IN (0,1)
+                                """, (dest_schema, dest_name))
+                                dest_count = int(dest_cur.fetchone()[0] or 0)
+                                self._log(
+                                    f"  Fast counts: Source={src_count:,}, Dest={dest_count:,}",
+                                    logging.INFO,
+                                    table_context,
+                                )
                             elif src_is_db2:
                                 # FAST MODE FOR DB2: Use SYSCAT.TABLES.CARD
                                 src_cur.execute("""
@@ -1672,8 +1771,7 @@ After installation, restart this application.
                                     src_count = src_cur.fetchone()[0]
                                 
                                 self._log(f"  Fast counts: Source={src_count:,}, Dest={dest_count:,}", logging.INFO, table_context)
-                            else:
-                                # Use fast count from sys.partitions (SQL Server to SQL Server only)
+                            elif not src_is_mysql:
                                 self._log(f"  Fast check: Querying sys.partitions for row count (source)...", logging.DEBUG, table_context)
                                 src_cur.execute("""
                                     SELECT SUM(p.rows) 
@@ -2074,7 +2172,7 @@ After installation, restart this application.
                         user=self.src_user_var.get(),
                         password=self.src_password_var.get() or None,
                         db_type=self.src_db_type_var.get(),
-                        port=int(self.src_port_var.get() or 50000),
+                        port=int(self.src_port_var.get() or default_port_for_db_type(self.src_db_type_var.get())),
                         timeout=30,
                     )
                     dest_conn = connect_to_any_database(
@@ -2084,7 +2182,7 @@ After installation, restart this application.
                         user=self.dest_user_var.get(),
                         password=self.dest_password_var.get() or None,
                         db_type=self.dest_db_type_var.get(),
-                        port=int(self.dest_port_var.get() or 50000),
+                        port=int(self.dest_port_var.get() or default_port_for_db_type(self.dest_db_type_var.get())),
                         timeout=30,
                     )
                     src_db_type_val = (
@@ -2097,6 +2195,8 @@ After installation, restart this application.
 
                 if src_is_db2:
                     src_cols_meta = fetch_db2_column_names(src_cur, schema, name)
+                elif is_mysql_db_type(src_db_type_val):
+                    src_cols_meta = fetch_mysql_column_names(src_cur, schema, name)
                 else:
                     src_cols_meta = fetch_sqlserver_column_names(src_cur, schema, name)
                 dest_cols_meta = fetch_sqlserver_column_names(
@@ -2108,6 +2208,8 @@ After installation, restart this application.
                 dest_pk = fetch_sqlserver_pk_columns(dest_cur, dest_schema, dest_name)
                 if src_is_db2:
                     src_pk = fetch_db2_pk_columns(src_cur, schema, name)
+                elif is_mysql_db_type(src_db_type_val):
+                    src_pk = fetch_mysql_pk_columns(src_cur, schema, name)
                 else:
                     src_pk = fetch_sqlserver_pk_columns(src_cur, schema, name)
                 override = (
@@ -2129,6 +2231,10 @@ After installation, restart this application.
                         src_sql = (
                             f'SELECT * FROM "{schema}"."{name}" '
                             f"FETCH FIRST {n_sample} ROWS ONLY"
+                        )
+                    elif is_mysql_db_type(src_db_type_val):
+                        src_sql = (
+                            f"SELECT * FROM {mysql_table_ref(schema, name)} LIMIT {int(n_sample)}"
                         )
                     else:
                         src_sql = (
@@ -2313,7 +2419,7 @@ After installation, restart this application.
                         user=self.src_user_var.get(),
                         password=self.src_password_var.get() or None,
                         db_type=self.src_db_type_var.get(),
-                        port=int(self.src_port_var.get() or 50000),
+                        port=int(self.src_port_var.get() or default_port_for_db_type(self.src_db_type_var.get())),
                         timeout=15
                     )
                     dest_conn = connect_to_any_database(
@@ -2323,7 +2429,7 @@ After installation, restart this application.
                         user=self.dest_user_var.get(),
                         password=self.dest_password_var.get() or None,
                         db_type=self.dest_db_type_var.get(),
-                        port=int(self.dest_port_var.get() or 50000),
+                        port=int(self.dest_port_var.get() or default_port_for_db_type(self.dest_db_type_var.get())),
                         timeout=15
                     )
                     src_db_type_val = (self.src_db_type_var.get() or "").strip().lower()
@@ -2337,6 +2443,8 @@ After installation, restart this application.
 
                 if src_is_db2:
                     src_cols_meta = fetch_db2_column_names(src_cur, schema, name)
+                elif is_mysql_db_type(src_db_type_val):
+                    src_cols_meta = fetch_mysql_column_names(src_cur, schema, name)
                 else:
                     src_cols_meta = fetch_sqlserver_column_names(src_cur, schema, name)
                 dest_cols_meta = fetch_sqlserver_column_names(
@@ -2347,6 +2455,8 @@ After installation, restart this application.
                 dest_pk = fetch_sqlserver_pk_columns(dest_cur, dest_schema, dest_name)
                 if src_is_db2:
                     src_pk = fetch_db2_pk_columns(src_cur, schema, name)
+                elif is_mysql_db_type(src_db_type_val):
+                    src_pk = fetch_mysql_pk_columns(src_cur, schema, name)
                 else:
                     src_pk = fetch_sqlserver_pk_columns(src_cur, schema, name)
 
@@ -2379,6 +2489,11 @@ After installation, restart this application.
                             f"SELECT * FROM {src_table_ref}{src_ob} "
                             f"FETCH FIRST {n_rows} ROWS ONLY"
                         )
+                    elif is_mysql_db_type(src_db_type_val):
+                        src_table_ref = mysql_table_ref(schema, name)
+                        ob_cols = ", ".join(f"`{c}`" for c in src_key_order)
+                        src_ob = f" ORDER BY {ob_cols}" if ob_cols else ""
+                        src_sql = f"SELECT * FROM {src_table_ref}{src_ob} LIMIT {int(n_rows)}"
                     else:
                         src_table_ref = f"[{schema}].[{name}]"
                         src_ob = sqlserver_order_by_clause(src_key_order)

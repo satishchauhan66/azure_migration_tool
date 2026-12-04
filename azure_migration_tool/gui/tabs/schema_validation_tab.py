@@ -20,14 +20,16 @@ sys.path.insert(0, str(parent_dir))
 
 from gui.utils.excel_utils import read_excel_file, create_sample_excel
 from gui.utils.database_utils import connect_with_msal_cache, connect_to_any_database
+from gui.utils.db_types import is_mysql_db_type, is_sqlserver_db_type
 from gui.utils.schema_remap import pair_tables_for_schema_remap
 from gui.utils.canvas_mousewheel import bind_canvas_vertical_scroll
 
 # Import DB2-agnostic schema helpers
 try:
     from gui.utils.db2_schema import (
-        is_db2_connection, fetch_tables_generic, fetch_columns_generic, 
-        table_exists_generic, get_tables_query, get_columns_query
+        is_db2_connection, fetch_tables_generic, fetch_columns_generic,
+        table_exists_generic, get_tables_query, get_columns_query,
+        fetch_indexes_generic,
     )
     _DB2_HELPERS_AVAILABLE = True
 except ImportError:
@@ -36,6 +38,7 @@ except ImportError:
     fetch_tables_generic = None
     fetch_columns_generic = None
     table_exists_generic = None
+    fetch_indexes_generic = None
 
 # Import DB2 to SQL type mapping validation
 try:
@@ -163,6 +166,46 @@ _SCHEMA_VALIDATION_OBJECT_TYPE_PREFIXES = frozenset(
         "SEQUENCE",
     }
 )
+
+_PROGRAMMABLE_TYPE_LABELS = {
+    "VIEW": "View",
+    "SQL_STORED_PROCEDURE": "Stored Procedure",
+    "SQL_STOR": "Stored Procedure",
+    "SQL_SCALAR_FUNCTION": "Scalar Function",
+    "SQL_TABLE_VALUED_FUNCTION": "Table-Valued Function",
+    "SQL_INLINE_TABLE_VALUED_FUNCTION": "Inline Table-Valued Function",
+    "SQL_FUNCTION": "Function",
+    "CLR_STORED_PROCEDURE": "CLR Stored Procedure",
+    "CLR_SCALAR_FUNCTION": "CLR Scalar Function",
+    "CLR_TABLE_VALUED_FUNCTION": "CLR Table-Valued Function",
+    "CLR_AGGREGATE_FUNCTION": "CLR Aggregate",
+    "SYNONYM": "Synonym",
+    "SEQUENCE": "Sequence",
+}
+
+
+def validation_object_type_from_programmable_key(key: str) -> str:
+    """Human-readable object type from programmable key Type.Schema.Name."""
+    head = (key or "").split(".", 1)[0].strip()
+    if head in _SCHEMA_VALIDATION_OBJECT_TYPE_PREFIXES:
+        return _PROGRAMMABLE_TYPE_LABELS.get(head, head.replace("_", " ").title())
+    return "Programmable"
+
+
+def validation_object_type_from_name(name: str) -> str:
+    """Best-effort type when only the object display name is known."""
+    key = (name or "").strip()
+    if not key:
+        return ""
+    prog = validation_object_type_from_programmable_key(key)
+    if prog != "Programmable":
+        return prog
+    parts = key.split(".")
+    if len(parts) >= 3:
+        return "Column"
+    if len(parts) == 2:
+        return "Table"
+    return "Object"
 
 
 def is_driver_missing_error(error_msg: str) -> bool:
@@ -1278,21 +1321,29 @@ class SchemaValidationTab:
         scrollbar = ttk.Scrollbar(tree_frame)
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
         
-        self.results_tree = ttk.Treeview(tree_frame, columns=("DB", "Source", "Destination", "Status", "Details"), 
-                                         show="tree headings", yscrollcommand=scrollbar.set)
+        self.results_tree = ttk.Treeview(
+            tree_frame,
+            columns=("DB", "ObjType", "Source", "Destination", "Status", "Details"),
+            show="tree headings",
+            yscrollcommand=scrollbar.set,
+        )
         scrollbar.config(command=self.results_tree.yview)
-        
+
         self.results_tree.heading("#0", text="Object", command=lambda: self._sort_treeview("#0"))
         self.results_tree.heading("DB", text="Database", command=lambda: self._sort_treeview("DB"))
+        self.results_tree.heading(
+            "ObjType", text="Object Type", command=lambda: self._sort_treeview("ObjType")
+        )
         self.results_tree.heading("Source", text="Source", command=lambda: self._sort_treeview("Source"))
         self.results_tree.heading("Destination", text="Destination", command=lambda: self._sort_treeview("Destination"))
         self.results_tree.heading("Status", text="Status", command=lambda: self._sort_treeview("Status"))
         self.results_tree.heading("Details", text="Details", command=lambda: self._sort_treeview("Details"))
-        
+
         self.results_tree.column("#0", width=200)
-        self.results_tree.column("DB", width=250)  # Increased width for database names
-        self.results_tree.column("Source", width=150)
-        self.results_tree.column("Destination", width=150)
+        self.results_tree.column("DB", width=220)
+        self.results_tree.column("ObjType", width=130)
+        self.results_tree.column("Source", width=130)
+        self.results_tree.column("Destination", width=130)
         self.results_tree.column("Status", width=100)
         self.results_tree.column("Details", width=200)
         
@@ -1462,8 +1513,12 @@ class SchemaValidationTab:
                         self.validation_log.see(tk.END)
                         
                         # Use DB2 or SQL Server query based on db_type
-                        if _DB2_HELPERS_AVAILABLE and src_db_type == 'db2':
-                            src_tables_list = fetch_tables_generic(src_cur, 'db2', src_schema_filter)
+                        if _DB2_HELPERS_AVAILABLE and (
+                            src_db_type == 'db2' or is_mysql_db_type(src_db_type)
+                        ):
+                            src_tables_list = fetch_tables_generic(
+                                src_cur, src_db_type, src_schema_filter
+                            )
                         else:
                             def query_src_tables():
                                 src_cur.execute("""
@@ -1494,8 +1549,12 @@ class SchemaValidationTab:
                         self.validation_log.insert(tk.END, "  Querying destination database for tables...\n")
                         self.validation_log.see(tk.END)
                         
-                        if _DB2_HELPERS_AVAILABLE and dest_db_type == 'db2':
-                            dest_tables_list = fetch_tables_generic(dest_cur, 'db2', dest_schema_filter)
+                        if _DB2_HELPERS_AVAILABLE and (
+                            dest_db_type == 'db2' or is_mysql_db_type(dest_db_type)
+                        ):
+                            dest_tables_list = fetch_tables_generic(
+                                dest_cur, dest_db_type, dest_schema_filter
+                            )
                         else:
                             def query_dest_tables():
                                 dest_cur.execute("""
@@ -1590,17 +1649,17 @@ class SchemaValidationTab:
                         
                         for table in sorted(common_tables):
                             item = self.results_tree.insert("", tk.END, text=table,
-                                                   values=(db_name, "Exists", "Exists", "Match OK", ""))
+                                                   values=(db_name, "Table", "Exists", "Exists", "Match OK", ""))
                             self.all_tree_items.append(item)
                         
                         for table in sorted(missing_in_dest):
                             item = self.results_tree.insert("", tk.END, text=table,
-                                                   values=(db_name, "Exists", "Missing", "Missing", "Table not in destination"))
+                                                   values=(db_name, "Table", "Exists", "Missing", "Missing", "Table not in destination"))
                             self.all_tree_items.append(item)
                         
                         for table in sorted(extra_in_dest):
                             item = self.results_tree.insert("", tk.END, text=table,
-                                                   values=(db_name, "Missing", "Exists", "Extra only", "Table not in source"))
+                                                   values=(db_name, "Table", "Missing", "Exists", "Extra only", "Table not in source"))
                             self.all_tree_items.append(item)
                     
                     # Validate columns
@@ -1619,7 +1678,13 @@ class SchemaValidationTab:
                             self.validation_log.see(tk.END)
                             
                             # Use DB2 or SQL Server query based on db_type
-                            if _DB2_HELPERS_AVAILABLE and src_db_type == 'db2':
+                            if _DB2_HELPERS_AVAILABLE and is_mysql_db_type(src_db_type):
+                                src_cols = fetch_columns_generic(src_cur, src_db_type, schema, name)
+                                src_columns = {
+                                    col['name']: (col['type'], col['length'], col['nullable'])
+                                    for col in src_cols
+                                }
+                            elif _DB2_HELPERS_AVAILABLE and src_db_type == 'db2':
                                 # Fetch DB2 columns with scale info for type mapping
                                 src_cur.execute("""
                                     SELECT COLNAME, TYPENAME, LENGTH, SCALE, NULLS
@@ -1664,9 +1729,16 @@ class SchemaValidationTab:
                             self.validation_log.insert(tk.END, f"    Querying destination columns for {table}...\n")
                             self.validation_log.see(tk.END)
                             
-                            if _DB2_HELPERS_AVAILABLE and dest_db_type == 'db2':
-                                dest_cols = fetch_columns_generic(dest_cur, 'db2', schema, name)
-                                dest_columns = {col['name']: (col['type'], col['length'], col['nullable']) for col in dest_cols}
+                            if _DB2_HELPERS_AVAILABLE and (
+                                dest_db_type == 'db2' or is_mysql_db_type(dest_db_type)
+                            ):
+                                dest_cols = fetch_columns_generic(
+                                    dest_cur, dest_db_type, schema, name
+                                )
+                                dest_columns = {
+                                    col['name']: (col['type'], col['length'], col['nullable'])
+                                    for col in dest_cols
+                                }
                             else:
                                 def query_dest_columns():
                                     dest_cur.execute("""
@@ -1691,7 +1763,10 @@ class SchemaValidationTab:
                             db_name = f"{self.src_db_var.get()} vs {self.dest_db_var.get()}"
                             
                             # Check if this is a cross-database comparison (DB2 to SQL Server)
-                            is_cross_db = (src_db_type == 'db2' and dest_db_type == 'sqlserver')
+                            is_cross_db = (
+                                (src_db_type == 'db2' or is_mysql_db_type(src_db_type))
+                                and is_sqlserver_db_type(dest_db_type)
+                            )
                             
                             # For cross-database, get destination table name from mapping
                             _tbl_map = getattr(self, '_cross_db_table_map', None) or {}
@@ -1751,7 +1826,7 @@ class SchemaValidationTab:
                                 for col_info in mapping_results['matching']:
                                     success_cols.append(col_info['column'])
                                     item = self.results_tree.insert("", tk.END, text=f"{table}.{col_info['column']}",
-                                                           values=(db_name, col_info['src_type'], col_info['dest_type'], 
+                                                           values=(db_name, "Column", col_info['src_type'], col_info['dest_type'], 
                                                                    "Mapped OK", col_info['message']))
                                     self.all_tree_items.append(item)
                                 
@@ -1759,25 +1834,25 @@ class SchemaValidationTab:
                                     if col_info['status'] == 'WARNING':
                                         warning_cols.append(col_info['column'])
                                         item = self.results_tree.insert("", tk.END, text=f"{table}.{col_info['column']}",
-                                                               values=(db_name, col_info['src_type'], col_info['dest_type'], 
+                                                               values=(db_name, "Column", col_info['src_type'], col_info['dest_type'], 
                                                                        "Warning", col_info['message']))
                                     else:  # ERROR
                                         mismatch_cols.append(col_info['column'])
                                         item = self.results_tree.insert("", tk.END, text=f"{table}.{col_info['column']}",
-                                                               values=(db_name, col_info['src_type'], col_info['dest_type'], 
+                                                               values=(db_name, "Column", col_info['src_type'], col_info['dest_type'], 
                                                                        "Mismatch", col_info['message']))
                                     self.all_tree_items.append(item)
                                 
                                 for col_info in mapping_results['missing_in_dest']:
                                     missing_cols.append(col_info['column'])
                                     item = self.results_tree.insert("", tk.END, text=f"{table}.{col_info['column']}",
-                                                           values=(db_name, col_info['src_type'], "Missing", 
+                                                           values=(db_name, "Column", col_info['src_type'], "Missing", 
                                                                    "Missing", "Column not in destination"))
                                     self.all_tree_items.append(item)
                                 
                                 for col_info in mapping_results['extra_in_dest']:
                                     item = self.results_tree.insert("", tk.END, text=f"{table}.{col_info['column']}",
-                                                           values=(db_name, "Missing", col_info['dest_type'], 
+                                                           values=(db_name, "Column", "Missing", col_info['dest_type'], 
                                                                    "Extra only", "Column only in destination"))
                                     self.all_tree_items.append(item)
                                 
@@ -1795,14 +1870,14 @@ class SchemaValidationTab:
                                     if col not in dest_columns:
                                         missing_cols.append(col)
                                         item = self.results_tree.insert("", tk.END, text=f"{table}.{col}",
-                                                               values=(db_name, "Exists", "Missing", "Missing", "Column not in destination"))
+                                                               values=(db_name, "Column", "Exists", "Missing", "Missing", "Column not in destination"))
                                         self.all_tree_items.append(item)
                                     elif src_columns[col] != dest_columns[col]:
                                         mismatch_cols.append(col)
                                         src_info = src_columns[col]
                                         dest_info = dest_columns[col]
                                         item = self.results_tree.insert("", tk.END, text=f"{table}.{col}",
-                                                               values=(db_name, str(src_info), str(dest_info), "Mismatch", "Column definition differs"))
+                                                               values=(db_name, "Column", str(src_info), str(dest_info), "Mismatch", "Column definition differs"))
                                         self.all_tree_items.append(item)
                                     else:
                                         # Columns match - show success for cross-db or if all types match
@@ -1820,262 +1895,37 @@ class SchemaValidationTab:
                         self.validation_log.insert(tk.END, "  Querying source database for indexes with columns...\n")
                         self.validation_log.see(tk.END)
                         
-                        # Helper to convert Java strings
-                        def to_str(val):
-                            return str(val).strip() if val is not None else ''
-                        
-                        # Fetch indexes with columns for signature matching
                         src_indexes_data = []
-                        
-                        # Use DB2-specific query if source is DB2
-                        if src_db_type == 'db2':
-                            schema_filter = src_schema_filter or ''
-                            # Fetch indexes with their columns using SYSCAT.INDEXCOLUSE
-                            if schema_filter:
-                                src_cur.execute("""
-                                    SELECT i.INDSCHEMA, i.TABNAME, i.INDNAME, 
-                                           CASE WHEN i.INDEXTYPE = 'CLUS' THEN 'CLUSTERED' ELSE 'NONCLUSTERED' END,
-                                           CASE WHEN i.UNIQUERULE = 'U' OR i.UNIQUERULE = 'P' THEN 1 ELSE 0 END,
-                                           CASE WHEN i.UNIQUERULE = 'P' THEN 1 ELSE 0 END,
-                                           COALESCE(ic.COLNAME, '')
-                                    FROM SYSCAT.INDEXES i
-                                    LEFT JOIN SYSCAT.INDEXCOLUSE ic ON i.INDSCHEMA = ic.INDSCHEMA AND i.INDNAME = ic.INDNAME
-                                    WHERE i.INDSCHEMA = ?
-                                    ORDER BY i.INDSCHEMA, i.TABNAME, i.INDNAME, ic.COLSEQ
-                                """, [schema_filter])
-                            else:
-                                src_cur.execute("""
-                                    SELECT i.INDSCHEMA, i.TABNAME, i.INDNAME,
-                                           CASE WHEN i.INDEXTYPE = 'CLUS' THEN 'CLUSTERED' ELSE 'NONCLUSTERED' END,
-                                           CASE WHEN i.UNIQUERULE = 'U' OR i.UNIQUERULE = 'P' THEN 1 ELSE 0 END,
-                                           CASE WHEN i.UNIQUERULE = 'P' THEN 1 ELSE 0 END,
-                                           COALESCE(ic.COLNAME, '')
-                                    FROM SYSCAT.INDEXES i
-                                    LEFT JOIN SYSCAT.INDEXCOLUSE ic ON i.INDSCHEMA = ic.INDSCHEMA AND i.INDNAME = ic.INDNAME
-                                    WHERE i.INDSCHEMA NOT LIKE 'SYS%'
-                                    ORDER BY i.INDSCHEMA, i.TABNAME, i.INDNAME, ic.COLSEQ
-                                """)
-                            
-                            # Group by index to collect columns
-                            index_columns = {}
-                            for row in src_cur.fetchall():
-                                key = f"{to_str(row[0])}.{to_str(row[1])}.{to_str(row[2])}"
-                                if key not in index_columns:
-                                    index_columns[key] = {
-                                        'name': to_str(row[2]),
-                                        'table': to_str(row[1]),
-                                        'schema': to_str(row[0]),
-                                        'type': to_str(row[3]),
-                                        'is_unique': bool(row[4]),
-                                        'is_primary': bool(row[5]),
-                                        'columns': []
-                                    }
-                                col = to_str(row[6])
-                                if col and col not in index_columns[key]['columns']:
-                                    index_columns[key]['columns'].append(col)
-                            src_indexes_data = list(index_columns.values())
+                        dest_indexes_data = []
+                        if fetch_indexes_generic:
+                            src_schema = (src_schema_filter or None) if src_db_type == "db2" else (
+                                src_schema_filter or None if is_mysql_db_type(src_db_type) else None
+                            )
+                            dest_schema = (dest_schema_filter or None) if dest_db_type == "db2" else (
+                                dest_schema_filter or None if is_mysql_db_type(dest_db_type) else None
+                            )
+                            src_indexes_data = fetch_indexes_generic(
+                                src_cur, src_db_type, src_schema,
+                            )
+                            dest_indexes_data = fetch_indexes_generic(
+                                dest_cur, dest_db_type, dest_schema,
+                            )
                         else:
-                            # SQL Server - fetch indexes with columns
-                            src_cur.execute("""
-                                SELECT 
-                                    s.name AS Schema_Name,
-                                    t.name AS Table_Name,
-                                    i.name AS Index_Name,
-                                    i.type_desc AS Index_Type,
-                                    i.is_unique,
-                                    i.is_primary_key,
-                                    c.name AS Column_Name
-                                FROM sys.indexes i
-                                INNER JOIN sys.tables t ON i.object_id = t.object_id
-                                INNER JOIN sys.schemas s ON t.schema_id = s.schema_id
-                                LEFT JOIN sys.index_columns ic ON i.object_id = ic.object_id AND i.index_id = ic.index_id
-                                LEFT JOIN sys.columns c ON ic.object_id = c.object_id AND ic.column_id = c.column_id
-                                WHERE i.type > 0
-                                    AND i.is_primary_key = 0
-                                    AND i.is_unique_constraint = 0
-                                ORDER BY s.name, t.name, i.name, ic.key_ordinal
-                            """)
-                            
-                            index_columns = {}
-                            for row in src_cur.fetchall():
-                                key = f"{row[0]}.{row[1]}.{row[2]}"
-                                if key not in index_columns:
-                                    index_columns[key] = {
-                                        'name': row[2],
-                                        'table': row[1],
-                                        'schema': row[0],
-                                        'type': row[3],
-                                        'is_unique': bool(row[4]),
-                                        'is_primary': bool(row[5]),
-                                        'columns': []
-                                    }
-                                if row[6] and row[6] not in index_columns[key]['columns']:
-                                    index_columns[key]['columns'].append(row[6])
-                            src_indexes_data = list(index_columns.values())
+                            self.validation_log.insert(
+                                tk.END,
+                                "  [X] Index helpers unavailable; cannot list indexes.\n",
+                            )
                         
                         self.validation_log.insert(tk.END, f"  [OK] Found {len(src_indexes_data)} index(es) in source\n")
                         self.validation_log.see(tk.END)
-                        
-                        self.validation_log.insert(tk.END, "  Querying destination database for indexes with columns...\n")
-                        self.validation_log.see(tk.END)
-                        
-                        dest_indexes_data = []
-                        
-                        # Use DB2-specific query if destination is DB2
-                        if dest_db_type == 'db2':
-                            schema_filter = dest_schema_filter or ''
-                            if schema_filter:
-                                dest_cur.execute("""
-                                    SELECT i.INDSCHEMA, i.TABNAME, i.INDNAME,
-                                           CASE WHEN i.INDEXTYPE = 'CLUS' THEN 'CLUSTERED' ELSE 'NONCLUSTERED' END,
-                                           CASE WHEN i.UNIQUERULE = 'U' OR i.UNIQUERULE = 'P' THEN 1 ELSE 0 END,
-                                           CASE WHEN i.UNIQUERULE = 'P' THEN 1 ELSE 0 END,
-                                           COALESCE(ic.COLNAME, '')
-                                    FROM SYSCAT.INDEXES i
-                                    LEFT JOIN SYSCAT.INDEXCOLUSE ic ON i.INDSCHEMA = ic.INDSCHEMA AND i.INDNAME = ic.INDNAME
-                                    WHERE i.INDSCHEMA = ?
-                                    ORDER BY i.INDSCHEMA, i.TABNAME, i.INDNAME, ic.COLSEQ
-                                """, [schema_filter])
-                            else:
-                                dest_cur.execute("""
-                                    SELECT i.INDSCHEMA, i.TABNAME, i.INDNAME,
-                                           CASE WHEN i.INDEXTYPE = 'CLUS' THEN 'CLUSTERED' ELSE 'NONCLUSTERED' END,
-                                           CASE WHEN i.UNIQUERULE = 'U' OR i.UNIQUERULE = 'P' THEN 1 ELSE 0 END,
-                                           CASE WHEN i.UNIQUERULE = 'P' THEN 1 ELSE 0 END,
-                                           COALESCE(ic.COLNAME, '')
-                                    FROM SYSCAT.INDEXES i
-                                    LEFT JOIN SYSCAT.INDEXCOLUSE ic ON i.INDSCHEMA = ic.INDSCHEMA AND i.INDNAME = ic.INDNAME
-                                    WHERE i.INDSCHEMA NOT LIKE 'SYS%'
-                                    ORDER BY i.INDSCHEMA, i.TABNAME, i.INDNAME, ic.COLSEQ
-                                """)
-                            
-                            index_columns = {}
-                            for row in dest_cur.fetchall():
-                                key = f"{to_str(row[0])}.{to_str(row[1])}.{to_str(row[2])}"
-                                if key not in index_columns:
-                                    index_columns[key] = {
-                                        'name': to_str(row[2]),
-                                        'table': to_str(row[1]),
-                                        'schema': to_str(row[0]),
-                                        'type': to_str(row[3]),
-                                        'is_unique': bool(row[4]),
-                                        'is_primary': bool(row[5]),
-                                        'columns': []
-                                    }
-                                col = to_str(row[6])
-                                if col and col not in index_columns[key]['columns']:
-                                    index_columns[key]['columns'].append(col)
-                            dest_indexes_data = list(index_columns.values())
-                        else:
-                            # SQL Server
-                            dest_cur.execute("""
-                                SELECT 
-                                    s.name AS Schema_Name,
-                                    t.name AS Table_Name,
-                                    i.name AS Index_Name,
-                                    i.type_desc AS Index_Type,
-                                    i.is_unique,
-                                    i.is_primary_key,
-                                    c.name AS Column_Name
-                                FROM sys.indexes i
-                                INNER JOIN sys.tables t ON i.object_id = t.object_id
-                                INNER JOIN sys.schemas s ON t.schema_id = s.schema_id
-                                LEFT JOIN sys.index_columns ic ON i.object_id = ic.object_id AND i.index_id = ic.index_id
-                                LEFT JOIN sys.columns c ON ic.object_id = c.object_id AND ic.column_id = c.column_id
-                                WHERE i.type > 0
-                                    AND i.is_primary_key = 0
-                                    AND i.is_unique_constraint = 0
-                                ORDER BY s.name, t.name, i.name, ic.key_ordinal
-                            """)
-                            
-                            index_columns = {}
-                            for row in dest_cur.fetchall():
-                                key = f"{row[0]}.{row[1]}.{row[2]}"
-                                if key not in index_columns:
-                                    index_columns[key] = {
-                                        'name': row[2],
-                                        'table': row[1],
-                                        'schema': row[0],
-                                        'type': row[3],
-                                        'is_unique': bool(row[4]),
-                                        'is_primary': bool(row[5]),
-                                        'columns': []
-                                    }
-                                if row[6] and row[6] not in index_columns[key]['columns']:
-                                    index_columns[key]['columns'].append(row[6])
-                            dest_indexes_data = list(index_columns.values())
-                        
                         self.validation_log.insert(tk.END, f"  [OK] Found {len(dest_indexes_data)} index(es) in destination\n")
-                        self.validation_log.insert(tk.END, "  Comparing indexes (using signature matching)...\n")
+                        self.validation_log.insert(tk.END, "  Comparing every source index to destination...\n")
                         self.validation_log.see(tk.END)
                         
                         db_name = f"{self.src_db_var.get()} vs {self.dest_db_var.get()}"
-                        
-                        # Use signature-based matching if available
-                        if _SIGNATURE_MATCHING_AVAILABLE and compare_indexes_with_signatures:
-                            index_results = compare_indexes_with_signatures(src_indexes_data, dest_indexes_data)
-                            
-                            summary = index_results['summary']
-                            self.validation_log.insert(tk.END, f"  Signature matching: {summary['matched']} matched ({summary['matched_renamed']} renamed), {summary['missing']} missing, {summary['extra']} extra\n")
-                            self.validation_log.see(tk.END)
-                            
-                            # Show matched by name
-                            for match_info in index_results.get('matched', []):
-                                if match_info.get('match_type') == 'NAME':
-                                    src_idx = match_info['source']
-                                    idx_name = f"{src_idx.get('schema', '')}.{src_idx.get('table', '')}.{src_idx.get('name', '')}"
-                                    # Only show if there are column differences
-                                    # item = self.results_tree.insert("", tk.END, text=idx_name,
-                                    #                        values=(db_name, "Match", "Match", "Match OK", match_info.get('message', '')))
-                                    # self.all_tree_items.append(item)
-                            
-                            # Show matched by signature (renamed - this is NOT an error!)
-                            for match_info in index_results.get('matched', []):
-                                if match_info.get('match_type') == 'SIGNATURE':
-                                    src_idx = match_info['source']
-                                    dest_idx = match_info['dest']
-                                    src_name = f"{src_idx.get('schema', '')}.{src_idx.get('table', '')}.{src_idx.get('name', '')}"
-                                    dest_name = dest_idx.get('name', '')
-                                    cols = ', '.join(src_idx.get('columns', [])[:3])
-                                    if len(src_idx.get('columns', [])) > 3:
-                                        cols += '...'
-                                    item = self.results_tree.insert("", tk.END, text=src_name,
-                                                           values=(db_name, src_idx.get('name', ''), dest_name, "Renamed OK", f"Same columns ({cols}), auto-generated names"))
-                                    self.all_tree_items.append(item)
-                            
-                            # Show actually missing (not just renamed)
-                            for idx_info in index_results.get('missing_in_dest', []):
-                                idx_name = f"{idx_info.get('schema', '')}.{idx_info.get('table', '')}.{idx_info.get('name', '')}"
-                                cols = ', '.join(idx_info.get('columns', [])[:3])
-                                item = self.results_tree.insert("", tk.END, text=idx_name,
-                                                       values=(db_name, "Exists", "Missing", "Missing", f"Columns: {cols}"))
-                                self.all_tree_items.append(item)
-                            
-                            # Show extra in destination
-                            for idx_info in index_results.get('extra_in_dest', []):
-                                idx_name = f"{idx_info.get('schema', '')}.{idx_info.get('table', '')}.{idx_info.get('name', '')}"
-                                cols = ', '.join(idx_info.get('columns', [])[:3])
-                                item = self.results_tree.insert("", tk.END, text=idx_name,
-                                                       values=(db_name, "Missing", "Exists", "Extra only", f"Columns: {cols}"))
-                                self.all_tree_items.append(item)
-                        else:
-                            # Fallback to name-based comparison
-                            self.validation_log.insert(tk.END, "  (Using name-based comparison - signature matching not available)\n")
-                            src_indexes = {f"{idx['schema']}.{idx['table']}.{idx['name']}": idx for idx in src_indexes_data}
-                            dest_indexes = {f"{idx['schema']}.{idx['table']}.{idx['name']}": idx for idx in dest_indexes_data}
-                            
-                            missing_in_dest = set(src_indexes.keys()) - set(dest_indexes.keys())
-                            extra_in_dest = set(dest_indexes.keys()) - set(src_indexes.keys())
-                            
-                            for idx in sorted(missing_in_dest):
-                                item = self.results_tree.insert("", tk.END, text=idx,
-                                                       values=(db_name, "Exists", "Missing", "Missing", "Index not in destination"))
-                                self.all_tree_items.append(item)
-                            
-                            for idx in sorted(extra_in_dest):
-                                item = self.results_tree.insert("", tk.END, text=idx,
-                                                       values=(db_name, "Missing", "Exists", "Extra only", "Index not in source"))
-                                self.all_tree_items.append(item)
+                        self._populate_index_validation_results(
+                            db_name, src_indexes_data, dest_indexes_data,
+                        )
                     
                     # Validate constraints (with signature matching for FKs)
                     if self.validate_constraints_var.get():
@@ -2092,7 +1942,12 @@ class SchemaValidationTab:
                         src_other_constraints = {}
                         src_defaults_data = []  # Default constraints with column info
                         
-                        if src_db_type == 'db2':
+                        if is_mysql_db_type(src_db_type):
+                            self.validation_log.insert(
+                                tk.END,
+                                "  Note: FK/default checks skipped for MySQL/MariaDB source.\n",
+                            )
+                        elif src_db_type == 'db2':
                             # DB2 doesn't have named default constraints - they're column attributes
                             src_defaults_data = []
                             schema_filter = src_schema_filter or ''
@@ -2259,7 +2114,9 @@ class SchemaValidationTab:
                         dest_other_constraints = {}
                         dest_defaults_data = []  # Default constraints with column info
                         
-                        if dest_db_type == 'db2':
+                        if is_mysql_db_type(dest_db_type):
+                            pass
+                        elif dest_db_type == 'db2':
                             # DB2 doesn't have named default constraints
                             dest_defaults_data = []
                             schema_filter = dest_schema_filter or ''
@@ -2436,7 +2293,7 @@ class SchemaValidationTab:
                                     cols = ', '.join(src_fk.get('columns', [])[:2])
                                     ref_table = src_fk.get('ref_table', '')
                                     item = self.results_tree.insert("", tk.END, text=src_name,
-                                                           values=(db_name, src_fk.get('name', ''), dest_name, "Renamed OK", f"FK on ({cols}) -> {ref_table}, auto-generated names"))
+                                                           values=(db_name, "Foreign Key", src_fk.get('name', ''), dest_name, "Renamed OK", f"FK on ({cols}) -> {ref_table}, auto-generated names"))
                                     self.all_tree_items.append(item)
                             
                             # Show action warnings (same structure but different ON DELETE/UPDATE)
@@ -2445,7 +2302,7 @@ class SchemaValidationTab:
                                 dest_fk = warn_info['dest']
                                 fk_name = f"{src_fk.get('schema', '')}.{src_fk.get('table', '')}.{src_fk.get('name', '')}"
                                 item = self.results_tree.insert("", tk.END, text=fk_name,
-                                                       values=(db_name, f"DEL:{src_fk.get('on_delete')}", f"DEL:{dest_fk.get('on_delete')}", "Action Diff", "FK actions differ"))
+                                                       values=(db_name, "Foreign Key", f"DEL:{src_fk.get('on_delete')}", f"DEL:{dest_fk.get('on_delete')}", "Action Diff", "FK actions differ"))
                                 self.all_tree_items.append(item)
                             
                             # Show actually missing FKs
@@ -2454,7 +2311,7 @@ class SchemaValidationTab:
                                 cols = ', '.join(fk_info.get('columns', [])[:2])
                                 ref_table = fk_info.get('ref_table', '')
                                 item = self.results_tree.insert("", tk.END, text=fk_name,
-                                                       values=(db_name, "Exists", "Missing", "Missing", f"FK on ({cols}) -> {ref_table}"))
+                                                       values=(db_name, "Foreign Key", "Exists", "Missing", "Missing", f"FK on ({cols}) -> {ref_table}"))
                                 self.all_tree_items.append(item)
                             
                             # Show extra FKs in destination
@@ -2463,7 +2320,7 @@ class SchemaValidationTab:
                                 cols = ', '.join(fk_info.get('columns', [])[:2])
                                 ref_table = fk_info.get('ref_table', '')
                                 item = self.results_tree.insert("", tk.END, text=fk_name,
-                                                       values=(db_name, "Missing", "Exists", "Extra only", f"FK on ({cols}) -> {ref_table}"))
+                                                       values=(db_name, "Foreign Key", "Missing", "Exists", "Extra only", f"FK on ({cols}) -> {ref_table}"))
                                 self.all_tree_items.append(item)
                         else:
                             # Fallback to name-based comparison for FKs
@@ -2473,11 +2330,11 @@ class SchemaValidationTab:
                             
                             for fk in set(src_fk_names.keys()) - set(dest_fk_names.keys()):
                                 item = self.results_tree.insert("", tk.END, text=fk,
-                                                       values=(db_name, "Exists", "Missing", "Missing", "FK not in destination"))
+                                                       values=(db_name, "Foreign Key", "Exists", "Missing", "Missing", "FK not in destination"))
                                 self.all_tree_items.append(item)
                             for fk in set(dest_fk_names.keys()) - set(src_fk_names.keys()):
                                 item = self.results_tree.insert("", tk.END, text=fk,
-                                                       values=(db_name, "Missing", "Exists", "Extra only", "FK not in source"))
+                                                       values=(db_name, "Foreign Key", "Missing", "Exists", "Extra only", "FK not in source"))
                                 self.all_tree_items.append(item)
                         
                         # Compare other constraints (check, unique) by name
@@ -2498,7 +2355,7 @@ class SchemaValidationTab:
                                     "",
                                     tk.END,
                                     text=const,
-                                    values=(db_name, "Exists", "N/A", "Expected (Azure)", azure_note),
+                                    values=(db_name, "Constraint", "Exists", "N/A", "Expected (Azure)", azure_note),
                                 )
                             else:
                                 item = self.results_tree.insert(
@@ -2507,6 +2364,7 @@ class SchemaValidationTab:
                                     text=const,
                                     values=(
                                         db_name,
+                                        "Constraint",
                                         "Exists",
                                         "Missing",
                                         "Missing",
@@ -2518,7 +2376,7 @@ class SchemaValidationTab:
                         for const in sorted(extra_other):
                             const_type = dest_other_constraints[const]
                             item = self.results_tree.insert("", tk.END, text=const,
-                                                   values=(db_name, "Missing", "Exists", "Extra only", f"{const_type} constraint not in source"))
+                                                   values=(db_name, "Constraint", "Missing", "Exists", "Extra only", f"{const_type} constraint not in source"))
                             self.all_tree_items.append(item)
                         
                         # Compare DEFAULT constraints using signature-based matching
@@ -2547,7 +2405,7 @@ class SchemaValidationTab:
                                     dest_name = dest_dc.get('name', '')
                                     col_name = src_dc.get('column', '')
                                     item = self.results_tree.insert("", tk.END, text=src_name,
-                                                           values=(db_name, src_dc.get('name', ''), dest_name, "Renamed OK", f"Default on {col_name}, auto-generated names"))
+                                                           values=(db_name, "Default Constraint", src_dc.get('name', ''), dest_name, "Renamed OK", f"Default on {col_name}, auto-generated names"))
                                     self.all_tree_items.append(item)
                             
                             # Show actually missing defaults (real errors)
@@ -2556,7 +2414,7 @@ class SchemaValidationTab:
                                 col_name = dc_info.get('column', '')
                                 definition = dc_info.get('definition', '')[:30]
                                 item = self.results_tree.insert("", tk.END, text=dc_name,
-                                                       values=(db_name, "Exists", "Missing", "Missing", f"Default on {col_name}: {definition}"))
+                                                       values=(db_name, "Default Constraint", "Exists", "Missing", "Missing", f"Default on {col_name}: {definition}"))
                                 self.all_tree_items.append(item)
                             
                             # Show extra defaults that are NOT auto-generated (warnings)
@@ -2565,7 +2423,7 @@ class SchemaValidationTab:
                                 col_name = dc_info.get('column', '')
                                 definition = dc_info.get('definition', '')[:30]
                                 item = self.results_tree.insert("", tk.END, text=dc_name,
-                                                       values=(db_name, "Missing", "Exists", "Extra only", f"Default on {col_name}: {definition}"))
+                                                       values=(db_name, "Default Constraint", "Missing", "Exists", "Extra only", f"Default on {col_name}: {definition}"))
                                 self.all_tree_items.append(item)
                             
                             # Show auto-generated defaults (ignorable info)
@@ -2573,7 +2431,7 @@ class SchemaValidationTab:
                                 dc_name = f"{dc_info.get('schema', '')}.{dc_info.get('table', '')}.{dc_info.get('name', '')}"
                                 col_name = dc_info.get('column', '')
                                 item = self.results_tree.insert("", tk.END, text=dc_name,
-                                                       values=(db_name, "N/A", "Exists", "Auto-Gen", f"Auto-generated default on {col_name} (safe to ignore)"))
+                                                       values=(db_name, "Default Constraint", "N/A", "Exists", "Auto-Gen", f"Auto-generated default on {col_name} (safe to ignore)"))
                                 self.all_tree_items.append(item)
                         else:
                             # Fallback to simple name-based comparison if signature matching not available
@@ -2587,7 +2445,7 @@ class SchemaValidationTab:
                             
                             for dc in sorted(missing_defaults):
                                 item = self.results_tree.insert("", tk.END, text=dc,
-                                                       values=(db_name, "Exists", "Missing", "Missing", "DEFAULT_CONSTRAINT not in destination"))
+                                                       values=(db_name, "Default Constraint", "Exists", "Missing", "Missing", "DEFAULT_CONSTRAINT not in destination"))
                                 self.all_tree_items.append(item)
                             
                             for dc in sorted(extra_defaults):
@@ -2596,10 +2454,10 @@ class SchemaValidationTab:
                                 # Check if auto-generated
                                 if is_cross_db and is_auto_generated_constraint_name and is_auto_generated_constraint_name(name):
                                     item = self.results_tree.insert("", tk.END, text=dc,
-                                                           values=(db_name, "N/A", "Exists", "Auto-Gen", "Auto-generated (safe to ignore)"))
+                                                           values=(db_name, "Default Constraint", "N/A", "Exists", "Auto-Gen", "Auto-generated (safe to ignore)"))
                                 else:
                                     item = self.results_tree.insert("", tk.END, text=dc,
-                                                           values=(db_name, "Missing", "Exists", "Extra only", "DEFAULT_CONSTRAINT not in source"))
+                                                           values=(db_name, "Default Constraint", "Missing", "Exists", "Extra only", "DEFAULT_CONSTRAINT not in source"))
                                 self.all_tree_items.append(item)
                     
                     # Validate all programmables and other objects
@@ -2608,8 +2466,13 @@ class SchemaValidationTab:
                         self.validation_log.insert(tk.END, "  Querying source database for programmables...\n")
                         self.validation_log.see(tk.END)
                         
-                        # Use DB2-specific query if source is DB2
-                        if src_db_type == 'db2':
+                        src_objects_list = []
+                        if is_mysql_db_type(src_db_type):
+                            self.validation_log.insert(
+                                tk.END,
+                                "  Note: Programmable object checks skipped for MySQL/MariaDB source.\n",
+                            )
+                        elif src_db_type == 'db2':
                             schema_filter = src_schema_filter or ''
                             if schema_filter:
                                 src_cur.execute("""
@@ -2637,7 +2500,8 @@ class SchemaValidationTab:
                                ORDER BY  Object_Type, Schema_Name, Object_Name
                             """)
                         
-                        src_objects_list = src_cur.fetchall()
+                        if not is_mysql_db_type(src_db_type):
+                            src_objects_list = src_cur.fetchall()
                         src_objects = {}
                         for row in src_objects_list:
                             obj_type = row[0].strip() if isinstance(row[0], str) else row[0]
@@ -2651,8 +2515,10 @@ class SchemaValidationTab:
                         self.validation_log.insert(tk.END, "  Querying destination database for programmables...\n")
                         self.validation_log.see(tk.END)
                         
-                        # Use DB2-specific query if destination is DB2
-                        if dest_db_type == 'db2':
+                        dest_objects_list = []
+                        if is_mysql_db_type(dest_db_type):
+                            pass
+                        elif dest_db_type == 'db2':
                             schema_filter = dest_schema_filter or ''
                             if schema_filter:
                                 dest_cur.execute("""
@@ -2680,7 +2546,8 @@ class SchemaValidationTab:
                                ORDER BY  Object_Type, Schema_Name, Object_Name
                             """)
                         
-                        dest_objects_list = dest_cur.fetchall()
+                        if not is_mysql_db_type(dest_db_type):
+                            dest_objects_list = dest_cur.fetchall()
                         dest_objects = {}
                         for row in dest_objects_list:
                             obj_type = row[0].strip() if isinstance(row[0], str) else row[0]
@@ -2700,47 +2567,41 @@ class SchemaValidationTab:
                         self.validation_log.see(tk.END)
                         
                         for obj in sorted(common_objects):
+                            obj_type = validation_object_type_from_programmable_key(obj)
                             if src_objects[obj] != dest_objects[obj]:
-                                item = self.results_tree.insert("", tk.END, text=obj,
-                                                       values=(db_name, "Different", "Different", "Mismatch", "Object type differs"))
-                                self.all_tree_items.append(item)
+                                self._add_schema_result(
+                                    obj, db_name, "Different", "Different", "Mismatch",
+                                    "Object type differs", obj_type,
+                                )
                             else:
-                                item = self.results_tree.insert("", tk.END, text=obj,
-                                                       values=(db_name, "Exists", "Exists", "Match OK", ""))
-                                self.all_tree_items.append(item)
+                                self._add_schema_result(
+                                    obj, db_name, "Exists", "Exists", "Match OK", "", obj_type,
+                                )
                         
                         for obj in sorted(missing_in_dest):
+                            obj_type = validation_object_type_from_programmable_key(obj)
                             azure_note = (
                                 expected_azure_gap_note(obj, "programmable", dest_is_azure)
                                 if expected_azure_gap_note
                                 else None
                             )
                             if azure_note:
-                                item = self.results_tree.insert(
-                                    "",
-                                    tk.END,
-                                    text=obj,
-                                    values=(db_name, "Exists", "N/A", "Expected (Azure)", azure_note),
+                                self._add_schema_result(
+                                    obj, db_name, "Exists", "N/A", "Expected (Azure)",
+                                    azure_note, obj_type,
                                 )
                             else:
-                                item = self.results_tree.insert(
-                                    "",
-                                    tk.END,
-                                    text=obj,
-                                    values=(
-                                        db_name,
-                                        "Exists",
-                                        "Missing",
-                                        "Missing",
-                                        f"{src_objects[obj]} not in destination",
-                                    ),
+                                self._add_schema_result(
+                                    obj, db_name, "Exists", "Missing", "Missing",
+                                    f"{src_objects[obj]} not in destination", obj_type,
                                 )
-                            self.all_tree_items.append(item)
                         
                         for obj in sorted(extra_in_dest):
-                            item = self.results_tree.insert("", tk.END, text=obj,
-                                                   values=(db_name, "Missing", "Exists", "Extra only", f"{dest_objects[obj]} not in source"))
-                            self.all_tree_items.append(item)
+                            obj_type = validation_object_type_from_programmable_key(obj)
+                            self._add_schema_result(
+                                obj, db_name, "Missing", "Exists", "Extra only",
+                                f"{dest_objects[obj]} not in source", obj_type,
+                            )
                     
                     self.validation_log.insert(tk.END, "\n[OK] Schema validation completed!\n")
                     self.export_btn.config(state=tk.NORMAL)
@@ -2967,8 +2828,19 @@ After installation, restart this application.
                 cols = values['values']
                 
                 if len(cols) >= 5:
-                    status = str(cols[3]) if len(cols) > 3 else ""
-                    details = str(cols[4]) if len(cols) > 4 else ""
+                    has_obj_type_col = len(cols) >= 6
+                    if has_obj_type_col:
+                        object_type = str(cols[1]) if cols[1] else validation_object_type_from_name(obj)
+                        source_val = cols[2]
+                        dest_val = cols[3]
+                        status = str(cols[4]) if len(cols) > 4 else ""
+                        details = str(cols[5]) if len(cols) > 5 else ""
+                    else:
+                        object_type = validation_object_type_from_name(obj)
+                        source_val = cols[1]
+                        dest_val = cols[2]
+                        status = str(cols[3]) if len(cols) > 3 else ""
+                        details = str(cols[4]) if len(cols) > 4 else ""
                     
                     # Skip matched if filtering
                     st = str(status)
@@ -2982,8 +2854,9 @@ After installation, restart this application.
                     row = {
                         "Database": cols[0] if cols[0] else f"{self.src_db_var.get()} vs {self.dest_db_var.get()}",
                         "Object": obj,
-                        "Source": cols[1],
-                        "Destination": cols[2],
+                        "Object Type": object_type,
+                        "Source": source_val,
+                        "Destination": dest_val,
                         "Status": status,
                         "Details": details,
                         "Action Required": self._get_action_required(status)
@@ -2996,13 +2869,14 @@ After installation, restart this application.
                         if len(parts) == 2:
                             # Table level: Schema.Table
                             table_data.append(row)
-                        elif len(parts) >= 3:
+                        elif len(parts) >= 3 and object_type == "Column":
                             # Column level: Schema.Table.Column
                             column_data.append({
                                 "Table": '.'.join(parts[:-1]),
                                 "Column": parts[-1],
-                                "Source Type": cols[1] if len(cols) > 1 else "",
-                                "Dest Type": cols[2] if len(cols) > 2 else "",
+                                "Object Type": object_type,
+                                "Source Type": source_val if source_val else "",
+                                "Dest Type": dest_val if dest_val else "",
                                 "Status": status,
                                 "Details": details
                             })
@@ -3012,8 +2886,8 @@ After installation, restart this application.
                             dest_db_type = self.dest_db_type_var.get() if hasattr(self, 'dest_db_type_var') else 'sqlserver'
                             
                             if src_db_type == 'db2' and dest_db_type == 'sqlserver':
-                                src_type = str(cols[1]) if len(cols) > 1 else ""
-                                dest_type = str(cols[2]) if len(cols) > 2 else ""
+                                src_type = str(source_val) if source_val else ""
+                                dest_type = str(dest_val) if dest_val else ""
                                 
                                 if src_type and src_type != 'Missing':
                                     try:
@@ -3195,6 +3069,168 @@ After installation, restart this application.
         else:
             return 'Review'
             
+    @staticmethod
+    def _index_display_name(idx: dict) -> str:
+        return f"{idx.get('schema', '')}.{idx.get('table', '')}.{idx.get('name', '')}"
+
+    @staticmethod
+    def _index_column_list_text(idx: dict, limit: int = 3) -> str:
+        cols = idx.get("columns") or []
+        text = ", ".join(str(c) for c in cols[:limit])
+        if len(cols) > limit:
+            text += "..."
+        return text
+
+    @staticmethod
+    def _index_definition_mismatch(src_idx: dict, dest_idx: dict) -> str:
+        """Empty string if definitions align; otherwise short mismatch reason."""
+        src_cols = [str(c).strip().upper() for c in (src_idx.get("columns") or []) if c]
+        dest_cols = [str(c).strip().upper() for c in (dest_idx.get("columns") or []) if c]
+        issues = []
+        if src_cols != dest_cols:
+            issues.append("key columns differ")
+        if bool(src_idx.get("is_unique")) != bool(dest_idx.get("is_unique")):
+            issues.append("unique flag differs")
+        src_type = str(src_idx.get("type") or "").strip().upper()
+        dest_type = str(dest_idx.get("type") or "").strip().upper()
+        if src_type and dest_type and src_type != dest_type:
+            pair = {src_type, dest_type}
+            if not (
+                pair <= {"CLUSTERED", "NONCLUSTERED"}
+                or pair <= {"BTREE", "INDEX"}
+                or "FULLTEXT" in pair
+            ):
+                issues.append(f"type ({src_type} vs {dest_type})")
+        return "; ".join(issues)
+
+    def _populate_index_validation_results(
+        self,
+        db_name: str,
+        src_indexes_data: list,
+        dest_indexes_data: list,
+    ):
+        """One grid row per index on source and per extra index on destination."""
+        if _SIGNATURE_MATCHING_AVAILABLE and compare_indexes_with_signatures:
+            index_results = compare_indexes_with_signatures(
+                src_indexes_data, dest_indexes_data,
+            )
+            summary = index_results["summary"]
+            self.validation_log.insert(
+                tk.END,
+                f"  Compared {summary['total_source']} source / {summary['total_dest']} dest: "
+                f"{summary['matched']} matched ({summary['matched_renamed']} renamed), "
+                f"{summary['missing']} missing, {summary['extra']} extra\n",
+            )
+            self.validation_log.see(tk.END)
+
+            for match_info in index_results.get("matched", []):
+                src_idx = match_info["source"]
+                dest_idx = match_info["dest"]
+                display = self._index_display_name(src_idx)
+                src_label = src_idx.get("name", "") or "Exists"
+                dest_label = dest_idx.get("name", "") or "Exists"
+                mismatch = self._index_definition_mismatch(src_idx, dest_idx)
+                if mismatch:
+                    self._add_schema_result(
+                        display, db_name, "Different", "Different", "Mismatch",
+                        mismatch, "Index",
+                    )
+                elif match_info.get("match_type") == "SIGNATURE":
+                    cols = self._index_column_list_text(src_idx)
+                    self._add_schema_result(
+                        display, db_name, src_label, dest_label, "Renamed OK",
+                        f"Same definition ({cols})", "Index",
+                    )
+                else:
+                    self._add_schema_result(
+                        display, db_name, src_label, dest_label, "Match OK", "", "Index",
+                    )
+
+            for idx_info in index_results.get("missing_in_dest", []):
+                display = self._index_display_name(idx_info)
+                cols = self._index_column_list_text(idx_info)
+                self._add_schema_result(
+                    display, db_name, "Exists", "Missing", "Missing",
+                    f"Columns: {cols}", "Index",
+                )
+
+            for idx_info in index_results.get("extra_in_dest", []):
+                display = self._index_display_name(idx_info)
+                cols = self._index_column_list_text(idx_info)
+                self._add_schema_result(
+                    display, db_name, "Missing", "Exists", "Extra only",
+                    f"Columns: {cols}", "Index",
+                )
+            return
+
+        self.validation_log.insert(
+            tk.END,
+            "  (Using name-based comparison - signature matching not available)\n",
+        )
+        src_by_key = {
+            self._index_display_name(idx): idx for idx in src_indexes_data
+        }
+        dest_by_key = {
+            self._index_display_name(idx): idx for idx in dest_indexes_data
+        }
+        for key in sorted(set(src_by_key) | set(dest_by_key)):
+            src_idx = src_by_key.get(key)
+            dest_idx = dest_by_key.get(key)
+            if src_idx and dest_idx:
+                mismatch = self._index_definition_mismatch(src_idx, dest_idx)
+                if mismatch:
+                    self._add_schema_result(
+                        key, db_name, "Different", "Different", "Mismatch",
+                        mismatch, "Index",
+                    )
+                else:
+                    self._add_schema_result(
+                        key, db_name, "Exists", "Exists", "Match OK", "", "Index",
+                    )
+            elif src_idx:
+                self._add_schema_result(
+                    key, db_name, "Exists", "Missing", "Missing",
+                    "Index not in destination", "Index",
+                )
+            else:
+                self._add_schema_result(
+                    key, db_name, "Missing", "Exists", "Extra only",
+                    "Index not in source", "Index",
+                )
+
+    def _schema_result_values(
+        self,
+        db_name: str,
+        source: str,
+        dest: str,
+        status: str,
+        details: str,
+        object_type: str,
+    ) -> tuple:
+        return (db_name, object_type, source, dest, status, details)
+
+    def _add_schema_result(
+        self,
+        object_name: str,
+        db_name: str,
+        source: str,
+        dest: str,
+        status: str,
+        details: str,
+        object_type: str,
+    ):
+        """Insert one validation row and track it for filtering."""
+        item = self.results_tree.insert(
+            "",
+            tk.END,
+            text=object_name,
+            values=self._schema_result_values(
+                db_name, source, dest, status, details, object_type
+            ),
+        )
+        self.all_tree_items.append(item)
+        return item
+
     def _sort_treeview(self, col):
         """Sort treeview by column."""
         # Get all items with their values
@@ -3392,17 +3428,17 @@ After installation, restart this application.
                             
                             for table in sorted(common_tables):
                                 item = self.results_tree.insert("", tk.END, text=table,
-                                                       values=(db_name, "Exists", "Exists", "Match OK", ""))
+                                                       values=(db_name, "Table", "Exists", "Exists", "Match OK", ""))
                                 self.all_tree_items.append(item)
                             
                             for table in sorted(missing_in_dest):
                                 item = self.results_tree.insert("", tk.END, text=table,
-                                                       values=(db_name, "Exists", "Missing", "Missing", "Table not in destination"))
+                                                       values=(db_name, "Table", "Exists", "Missing", "Missing", "Table not in destination"))
                                 self.all_tree_items.append(item)
                             
                             for table in sorted(extra_in_dest):
                                 item = self.results_tree.insert("", tk.END, text=table,
-                                                       values=(db_name, "Missing", "Exists", "Extra only", "Table not in source"))
+                                                       values=(db_name, "Table", "Missing", "Exists", "Extra only", "Table not in source"))
                                 self.all_tree_items.append(item)
                         
                         # Validate columns
@@ -3438,80 +3474,39 @@ After installation, restart this application.
                                 for col in src_columns:
                                     if col not in dest_columns:
                                         item = self.results_tree.insert("", tk.END, text=f"{table}.{col}",
-                                                               values=(db_name, "Exists", "Missing", "Missing", "Column not in destination"))
+                                                               values=(db_name, "Column", "Exists", "Missing", "Missing", "Column not in destination"))
                                         self.all_tree_items.append(item)
                                     elif src_columns[col] != dest_columns[col]:
                                         item = self.results_tree.insert("", tk.END, text=f"{table}.{col}",
-                                                               values=(db_name, "Different", "Different", "Mismatch", "Column definition differs"))
+                                                               values=(db_name, "Column", "Different", "Different", "Mismatch", "Column definition differs"))
                                         self.all_tree_items.append(item)
                         
                         # Validate indexes
                         if self.validate_indexes_var.get():
                             self.validation_log.insert(tk.END, f"[{cfg.get('src_db')}] Validating indexes...\n")
                             self.validation_log.see(tk.END)
-                            
-                            src_cur.execute("""
-                                SELECT 
-                                    s.name AS Schema_Name,
-                                    t.name AS Table_Name,
-                                    i.name AS Index_Name,
-                                    i.type_desc AS Index_Type,
-                                    i.is_unique,
-                                    i.is_primary_key
-                                FROM sys.indexes i
-                                INNER JOIN sys.tables t ON i.object_id = t.object_id
-                                INNER JOIN sys.schemas s ON t.schema_id = s.schema_id
-                                WHERE i.type > 0
-                                    AND i.is_primary_key = 0
-                                    AND i.is_unique_constraint = 0
-                                ORDER BY s.name, t.name, i.name
-                            """)
-                            src_indexes = {}
-                            for row in src_cur.fetchall():
-                                key = f"{row[0]}.{row[1]}.{row[2]}"
-                                src_indexes[key] = (row[3], row[4], row[5])
-                            
-                            dest_cur.execute("""
-                                SELECT 
-                                    s.name AS Schema_Name,
-                                    t.name AS Table_Name,
-                                    i.name AS Index_Name,
-                                    i.type_desc AS Index_Type,
-                                    i.is_unique,
-                                    i.is_primary_key
-                                FROM sys.indexes i
-                                INNER JOIN sys.tables t ON i.object_id = t.object_id
-                                INNER JOIN sys.schemas s ON t.schema_id = s.schema_id
-                                WHERE i.type > 0
-                                    AND i.is_primary_key = 0
-                                    AND i.is_unique_constraint = 0
-                                ORDER BY s.name, t.name, i.name
-                            """)
-                            dest_indexes = {}
-                            for row in dest_cur.fetchall():
-                                key = f"{row[0]}.{row[1]}.{row[2]}"
-                                dest_indexes[key] = (row[3], row[4], row[5])
-                            
                             db_name = f"{cfg.get('src_db')} vs {cfg.get('dest_db')}"
-                            missing_in_dest = set(src_indexes.keys()) - set(dest_indexes.keys())
-                            extra_in_dest = set(dest_indexes.keys()) - set(src_indexes.keys())
-                            common_indexes = set(src_indexes.keys()) & set(dest_indexes.keys())
-                            
-                            for idx in sorted(common_indexes):
-                                if src_indexes[idx] != dest_indexes[idx]:
-                                    item = self.results_tree.insert("", tk.END, text=idx,
-                                                           values=(db_name, "Different", "Different", "Mismatch", "Index definition differs"))
-                                    self.all_tree_items.append(item)
-                            
-                            for idx in sorted(missing_in_dest):
-                                item = self.results_tree.insert("", tk.END, text=idx,
-                                                       values=(db_name, "Exists", "Missing", "Missing", "Index not in destination"))
-                                self.all_tree_items.append(item)
-                            
-                            for idx in sorted(extra_in_dest):
-                                item = self.results_tree.insert("", tk.END, text=idx,
-                                                       values=(db_name, "Missing", "Exists", "Extra only", "Index not in source"))
-                                self.all_tree_items.append(item)
+                            if fetch_indexes_generic:
+                                bulk_src_schema = cfg.get("src_schema") or None
+                                bulk_dest_schema = cfg.get("dest_schema") or None
+                                if bulk_src_schema == "":
+                                    bulk_src_schema = None
+                                if bulk_dest_schema == "":
+                                    bulk_dest_schema = None
+                                src_indexes_data = fetch_indexes_generic(
+                                    src_cur, src_dt_bulk, bulk_src_schema,
+                                )
+                                dest_indexes_data = fetch_indexes_generic(
+                                    dest_cur, dest_dt_bulk, bulk_dest_schema,
+                                )
+                                self._populate_index_validation_results(
+                                    db_name, src_indexes_data, dest_indexes_data,
+                                )
+                            else:
+                                self.validation_log.insert(
+                                    tk.END,
+                                    "  [X] Index helpers unavailable.\n",
+                                )
                         
                         # Validate primary keys (CLUSTERED vs NONCLUSTERED, columns) for exact replication
                         if self.validate_indexes_var.get():
@@ -3590,12 +3585,12 @@ After installation, restart this application.
                                 if not src_info:
                                     obj_name = dest_info[0]
                                     item = self.results_tree.insert("", tk.END, text=obj_name,
-                                                           values=(db_name, "Missing", "Exists", "Extra only", "Primary key not in source"))
+                                                           values=(db_name, "Primary Key", "Missing", "Exists", "Extra only", "Primary key not in source"))
                                     self.all_tree_items.append(item)
                                 elif not dest_info:
                                     obj_name = src_info[0]
                                     item = self.results_tree.insert("", tk.END, text=obj_name,
-                                                           values=(db_name, "Exists", "Missing", "Missing", "Primary key not in destination"))
+                                                           values=(db_name, "Primary Key", "Exists", "Missing", "Missing", "Primary key not in destination"))
                                     self.all_tree_items.append(item)
                                 else:
                                     obj_name = src_info[0]
@@ -3608,7 +3603,7 @@ After installation, restart this application.
                                         elif src_cols != dest_cols:
                                             detail = "Primary key columns differ"
                                         item = self.results_tree.insert("", tk.END, text=obj_name,
-                                                               values=(db_name, "Different", "Different", "Mismatch", detail))
+                                                               values=(db_name, "Primary Key", "Different", "Different", "Mismatch", detail))
                                         self.all_tree_items.append(item)
                         
                         # Validate constraints
@@ -3652,7 +3647,7 @@ After installation, restart this application.
                             for const in sorted(common_constraints):
                                 if src_constraints[const] != dest_constraints[const]:
                                     item = self.results_tree.insert("", tk.END, text=const,
-                                                           values=(db_name, "Different", "Different", "Mismatch", "Constraint type differs"))
+                                                           values=(db_name, "Constraint", "Different", "Different", "Mismatch", "Constraint type differs"))
                                     self.all_tree_items.append(item)
                             
                             for const in sorted(missing_in_dest):
@@ -3666,20 +3661,20 @@ After installation, restart this application.
                                         "",
                                         tk.END,
                                         text=const,
-                                        values=(db_name, "Exists", "N/A", "Expected (Azure)", azure_note),
+                                        values=(db_name, "Constraint", "Exists", "N/A", "Expected (Azure)", azure_note),
                                     )
                                 else:
                                     item = self.results_tree.insert(
                                         "",
                                         tk.END,
                                         text=const,
-                                        values=(db_name, "Exists", "Missing", "Missing", "Constraint not in destination"),
+                                        values=(db_name, "Constraint", "Exists", "Missing", "Missing", "Constraint not in destination"),
                                     )
                                 self.all_tree_items.append(item)
                             
                             for const in sorted(extra_in_dest):
                                 item = self.results_tree.insert("", tk.END, text=const,
-                                                       values=(db_name, "Missing", "Exists", "Extra only", "Constraint not in source"))
+                                                       values=(db_name, "Constraint", "Missing", "Exists", "Extra only", "Constraint not in source"))
                                 self.all_tree_items.append(item)
                         
                         # Validate all programmables and other objects
@@ -3723,47 +3718,41 @@ After installation, restart this application.
                             common_objects = set(src_objects.keys()) & set(dest_objects.keys())
                             
                             for obj in sorted(common_objects):
+                                obj_type = validation_object_type_from_programmable_key(obj)
                                 if src_objects[obj] != dest_objects[obj]:
-                                    item = self.results_tree.insert("", tk.END, text=obj,
-                                                           values=(db_name, "Different", "Different", "Mismatch", "Object type differs"))
-                                    self.all_tree_items.append(item)
+                                    self._add_schema_result(
+                                        obj, db_name, "Different", "Different", "Mismatch",
+                                        "Object type differs", obj_type,
+                                    )
                                 else:
-                                    item = self.results_tree.insert("", tk.END, text=obj,
-                                                           values=(db_name, "Exists", "Exists", "Match OK", ""))
-                                    self.all_tree_items.append(item)
+                                    self._add_schema_result(
+                                        obj, db_name, "Exists", "Exists", "Match OK", "", obj_type,
+                                    )
                             
                             for obj in sorted(missing_in_dest):
+                                obj_type = validation_object_type_from_programmable_key(obj)
                                 azure_note = (
                                     expected_azure_gap_note(obj, "programmable", dest_is_azure)
                                     if expected_azure_gap_note
                                     else None
                                 )
                                 if azure_note:
-                                    item = self.results_tree.insert(
-                                        "",
-                                        tk.END,
-                                        text=obj,
-                                        values=(db_name, "Exists", "N/A", "Expected (Azure)", azure_note),
+                                    self._add_schema_result(
+                                        obj, db_name, "Exists", "N/A", "Expected (Azure)",
+                                        azure_note, obj_type,
                                     )
                                 else:
-                                    item = self.results_tree.insert(
-                                        "",
-                                        tk.END,
-                                        text=obj,
-                                        values=(
-                                            db_name,
-                                            "Exists",
-                                            "Missing",
-                                            "Missing",
-                                            f"{src_objects[obj]} not in destination",
-                                        ),
+                                    self._add_schema_result(
+                                        obj, db_name, "Exists", "Missing", "Missing",
+                                        f"{src_objects[obj]} not in destination", obj_type,
                                     )
-                                self.all_tree_items.append(item)
                             
                             for obj in sorted(extra_in_dest):
-                                item = self.results_tree.insert("", tk.END, text=obj,
-                                                       values=(db_name, "Missing", "Exists", "Extra only", f"{dest_objects[obj]} not in source"))
-                                self.all_tree_items.append(item)
+                                obj_type = validation_object_type_from_programmable_key(obj)
+                                self._add_schema_result(
+                                    obj, db_name, "Missing", "Exists", "Extra only",
+                                    f"{dest_objects[obj]} not in source", obj_type,
+                                )
                         
                         total_success += 1
                     except Exception as e:
@@ -6700,6 +6689,7 @@ After installation, restart this application.
                 status = self.results_tree.set(item, "Status")
                 obj = values['text']
                 db_name = self.results_tree.set(item, "DB")
+                obj_type = self.results_tree.set(item, "ObjType")
                 
                 # Check status filter (exact match on combobox value, not substring)
                 status_match = (status_filter == "All" or status == status_filter)
@@ -6708,6 +6698,7 @@ After installation, restart this application.
                 search_match = (not search_term or 
                                search_term in obj.lower() or 
                                search_term in db_name.lower() or
+                               search_term in (obj_type or "").lower() or
                                search_term in status.lower())
                 
                 # Show or hide item
