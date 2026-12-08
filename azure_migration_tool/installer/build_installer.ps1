@@ -112,6 +112,35 @@ if (-not (Test-Path $AzCopyExe)) {
 }
 Write-Host "AzCopy present for bundle: $AzCopyExe"
 
+# 1d2. MariaDB client + MyDumper (Mydumper tab) — MariaDB always; mydumper if URL/exes/MSYS2
+$MariaMysql = Join-Path $ScriptDir "mariadb_client\extracted\mariadb-10.11.10-winx64\bin\mysql.exe"
+if (-not (Test-Path $MariaMysql)) {
+    Write-Host "Downloading MariaDB client for MyDumper / MySQL..."
+    & (Join-Path $ScriptDir "download_mariadb_client.ps1")
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "WARNING: MariaDB client download failed; Mydumper tab may be incomplete." -ForegroundColor Yellow
+    }
+}
+if (Test-Path $MariaMysql) {
+    Write-Host "MariaDB client present: $MariaMysql"
+} else {
+    Write-Host "Warning: MariaDB client not bundled." -ForegroundColor Yellow
+}
+
+$MydumperExe = Join-Path $ScriptDir "mydumper\mydumper.exe"
+if (-not (Test-Path $MydumperExe)) {
+    Write-Host "Fetching MyDumper tools (optional; requires URL, MSYS2, or pre-placed exes)..."
+    & (Join-Path $ScriptDir "download_mydumper.ps1") -AllowPartial
+    if ($LASTEXITCODE -eq 2) {
+        Write-Host "Note: MyDumper binaries not installed — bundle installer\\mydumper or set mydumper_windows.url" -ForegroundColor Yellow
+    }
+}
+if ((Test-Path (Join-Path $ScriptDir "mydumper\mydumper.exe")) -and (Test-Path (Join-Path $ScriptDir "mydumper\myloader.exe"))) {
+    Write-Host "MyDumper present for bundle: $ScriptDir\mydumper"
+} else {
+    Write-Host "MyDumper not in installer payload (MariaDB client may still be included)." -ForegroundColor Yellow
+}
+
 # 1e. Ensure Azure CLI MSI is present (installed during setup for az login / AzCopy AZCLI)
 $AzureCliMsi = Join-Path $ScriptDir "azurecli\AzureCLI.msi"
 if (-not (Test-Path $AzureCliMsi) -or ((Get-Item $AzureCliMsi).Length -lt 1000000)) {
@@ -204,6 +233,9 @@ if (Test-Path (Join-Path $ScriptDir "azurecli\AzureCLI.msi")) { $makensisArgs = 
 if (Test-Path (Join-Path $ScriptDir "java\bin\java.exe")) { $makensisArgs = @("/DHAVE_JAVA") + $makensisArgs }
 if (Test-Path $BcpMsi) { $makensisArgs = @("/DHAVE_BCP") + $makensisArgs }
 if (Test-Path $AzCopyExe) { $makensisArgs = @("/DHAVE_AZCOPY") + $makensisArgs }
+if (Test-Path $MariaMysql) { $makensisArgs = @("/DHAVE_MARIADB_CLIENT") + $makensisArgs }
+$MyLoaderExe = Join-Path $ScriptDir "mydumper\myloader.exe"
+if ((Test-Path $MydumperExe) -and (Test-Path $MyLoaderExe)) { $makensisArgs = @("/DHAVE_MYDUMPER") + $makensisArgs }
 Write-Host "Building installer with NSIS..."
 Push-Location $AppDir
 try {

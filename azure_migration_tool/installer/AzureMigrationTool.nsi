@@ -53,6 +53,9 @@
 !define BCP_MSI            "tools\SqlCmdLnUtils.msi"
 ; AzCopy v10 (blob upload) - run installer\download_azcopy.ps1 or build_installer.ps1
 !define AZCOPY_DIR         "azcopy"
+; MariaDB client + MyDumper (Mydumper tab) - run installer\download_mydumper.ps1
+!define MARIADB_CLIENT_DIR "mariadb_client"
+!define MYDUMPER_DIR       "mydumper"
 
 ; ---------------------------------------------------------------------------
 ; Installer attributes
@@ -78,7 +81,7 @@ Unicode True
 !define MUI_ABORTWARNING
 !define MUI_BRANDINGTEXT "Developed by 66Degrees"
 !define MUI_WELCOMEPAGE_TITLE "Welcome to ${PRODUCT_NAME} Setup"
-!define MUI_WELCOMEPAGE_TEXT "This will install ${PRODUCT_NAME} and optional components.$\r$\n$\r$\nYou can install for the current user only, or for all users (requires administrator).$\r$\n$\r$\nIncluded: application; AzCopy (blob upload); Azure CLI (az login for blob auth); BCP/SQL Command Line tools (if bundled); ODBC Driver 18 (all-users); Java 17 for DB2/JDBC if bundled.$\r$\nThe app exe already contains the DB2 JDBC driver (db2jcc4.jar).$\r$\n$\r$\nClick Next to continue."
+!define MUI_WELCOMEPAGE_TEXT "This will install ${PRODUCT_NAME} and optional components.$\r$\n$\r$\nYou can install for the current user only, or for all users (requires administrator).$\r$\n$\r$\nIncluded: application; AzCopy (blob upload); Azure CLI (az login for blob auth); BCP/SQL Command Line tools (if bundled); MariaDB client and MyDumper tools (if bundled); ODBC Driver 18 (all-users); Java 17 for DB2/JDBC if bundled.$\r$\nThe app exe already contains the DB2 JDBC driver (db2jcc4.jar).$\r$\n$\r$\nClick Next to continue."
 !define MUI_FINISHPAGE_TITLE "Completing ${PRODUCT_NAME} Setup"
 !define MUI_FINISHPAGE_TEXT "${PRODUCT_NAME} has been installed.$\r$\n$\r$\nPer-user installs may skip machine-wide MSIs (ODBC / Azure CLI); use All users install or install those tools separately if needed.$\r$\n$\r$\nAfter setup, open the app and click Sign in to Azure (uses Azure CLI / browser).$\r$\n$\r$\nDeveloped by 66Degrees."
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${PRODUCT_EXE}"
@@ -219,6 +222,32 @@ Section "MainSection" SEC01
   SetOutPath "$INSTDIR"
   !endif
 
+  !ifdef HAVE_MARIADB_CLIENT
+  DetailPrint "Installing bundled MariaDB client (MySQL/Mydumper)..."
+  SetOutPath "$INSTDIR\tools\mariadb_client"
+  File /r "${MARIADB_CLIENT_DIR}"
+  DetailPrint "Publishing MariaDB client for all users (ProgramData)..."
+  CreateDirectory "$COMMONAPPDATA\AzureMigrationTool\tools"
+  SetOutPath "$COMMONAPPDATA\AzureMigrationTool\tools\mariadb_client"
+  File /r "${MARIADB_CLIENT_DIR}"
+  SetOutPath "$INSTDIR"
+  !endif
+
+  !ifdef HAVE_MYDUMPER
+  DetailPrint "Installing bundled MyDumper / MyLoader..."
+  SetOutPath "$INSTDIR\tools\mydumper"
+  File "${MYDUMPER_DIR}\mydumper.exe"
+  File "${MYDUMPER_DIR}\myloader.exe"
+  File /nonfatal "${MYDUMPER_DIR}\*.dll"
+  DetailPrint "Publishing migration engine for all users (ProgramData)..."
+  CreateDirectory "$COMMONAPPDATA\AzureMigrationTool\tools\mydumper"
+  SetOutPath "$COMMONAPPDATA\AzureMigrationTool\tools\mydumper"
+  File "${MYDUMPER_DIR}\mydumper.exe"
+  File "${MYDUMPER_DIR}\myloader.exe"
+  File /nonfatal "${MYDUMPER_DIR}\*.dll"
+  SetOutPath "$INSTDIR"
+  !endif
+
   ; Registry + uninstall (hive follows install mode; stable id for in-place upgrades)
   ${if} $MultiUser.InstallMode == "AllUsers"
     WriteRegStr HKLM "Software\${PRODUCT_NAME}" "InstallPath" "$INSTDIR"
@@ -270,7 +299,14 @@ Section "Uninstall"
   Delete "$INSTDIR\tools\SqlCmdLnUtils.msi"
   Delete "$INSTDIR\tools\azcopy\azcopy.exe"
   RMDir "$INSTDIR\tools\azcopy"
+  RMDir /r "$INSTDIR\tools\mariadb_client"
+  Delete "$INSTDIR\tools\mydumper\mydumper.exe"
+  Delete "$INSTDIR\tools\mydumper\myloader.exe"
+  Delete "$INSTDIR\tools\mydumper\*.dll"
+  RMDir "$INSTDIR\tools\mydumper"
   RMDir "$INSTDIR\tools"
+  RMDir /r "$COMMONAPPDATA\AzureMigrationTool\tools"
+  RMDir "$COMMONAPPDATA\AzureMigrationTool"
   RMDir /r "$INSTDIR\java"
   RMDir "$INSTDIR"
 

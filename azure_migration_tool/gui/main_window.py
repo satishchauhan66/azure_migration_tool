@@ -284,6 +284,7 @@ class MainWindow:
         tools_menu.add_separator()
         tools_menu.add_command(label="ADF Migration...", command=self._open_adf_migration)
         tools_menu.add_command(label="Data Migration...", command=self._open_data_migration)
+        tools_menu.add_command(label="MySQL logical migration...", command=self._open_mydumper_tool)
         tools_menu.add_command(label="MI PITR Restore...", command=self._open_mi_pitr_restore)
         tools_menu.add_command(label="Local Backup (multiple DBs)...", command=self._open_local_backup_bulk)
         tools_menu.add_command(
@@ -376,6 +377,14 @@ class MainWindow:
             "azure_migration_tool.gui.tabs.data_migration_tab",
             "DataMigrationTab",
             "Data Migration",
+        )
+
+    def _open_mydumper_tool(self):
+        """Open Mydumper / Myloader in a separate window (Tools menu)."""
+        self._open_tool_window(
+            "azure_migration_tool.gui.tabs.mydumper_tab",
+            "MydumperTab",
+            "MySQL logical migration",
         )
 
     def _open_mi_pitr_restore(self):
@@ -1054,6 +1063,21 @@ Make sure to download the version matching your Python architecture (32-bit or 6
             
             # PySpark not required (Legacy validation uses Python-only path)
             lines.append("[OK] Legacy validation: Python-only (no PySpark required)")
+
+            try:
+                from src.utils.mydumper_tools import mydumper_tool_status
+            except ImportError:
+                from azure_migration_tool.src.utils.mydumper_tools import mydumper_tool_status
+            md_ok, md_msg = mydumper_tool_status()
+            try:
+                from src.utils.mydumper_tools import migration_tools_ui_status
+            except ImportError:
+                from azure_migration_tool.src.utils.mydumper_tools import migration_tools_ui_status
+            ui_line, _, can_migrate = migration_tools_ui_status()
+            if md_ok:
+                lines.append(f"[OK] MySQL migration tools: {ui_line}")
+            else:
+                lines.append(f"[OPTIONAL] MySQL migration (Tools menu): {ui_line}")
             
             # JDBC
             jdbc_ok, jdbc_msg = checker.check_jdbc_drivers()

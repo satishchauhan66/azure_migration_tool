@@ -16,22 +16,57 @@ from typing import Any, Dict, List, Optional
 logger = logging.getLogger(__name__)
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-_BUNDLED_MARIADB_BIN = (
-    _REPO_ROOT
-    / "_tools"
-    / "mariadb_client"
-    / "extracted"
-    / "mariadb-10.11.10-winx64"
-    / "bin"
-)
+_MARIADB_VERSION_DIR = "mariadb-10.11.10-winx64"
+
+
+def _mariadb_bin_candidates() -> List[Path]:
+    """Portable MariaDB client bin folders (dev _tools, installer, PyInstaller app dir)."""
+    if sys.platform != "win32":
+        return []
+    try:
+        from src.utils.bcp_tools import get_app_base_dir, get_bundled_resource_dir
+    except ImportError:
+        try:
+            from azure_migration_tool.src.utils.bcp_tools import (
+                get_app_base_dir,
+                get_bundled_resource_dir,
+            )
+        except ImportError:
+            get_app_base_dir = lambda: _REPO_ROOT  # type: ignore[assignment,misc]
+            get_bundled_resource_dir = get_app_base_dir  # type: ignore[assignment]
+
+    rel_tools = Path("tools") / "mariadb_client" / "extracted" / _MARIADB_VERSION_DIR / "bin"
+    out: List[Path] = []
+    seen: set[str] = set()
+    try:
+        from src.utils.mydumper_tools import shared_migration_tools_root
+    except ImportError:
+        try:
+            from azure_migration_tool.src.utils.mydumper_tools import shared_migration_tools_root
+        except ImportError:
+            shared_migration_tools_root = None  # type: ignore[assignment,misc]
+    if shared_migration_tools_root is not None:
+        p = shared_migration_tools_root() / "mariadb_client" / "extracted" / _MARIADB_VERSION_DIR / "bin"
+        if p.is_dir():
+            out.append(p)
+            seen.add(str(p).lower())
+    roots = {_REPO_ROOT, get_app_base_dir(), get_bundled_resource_dir()}
+    for root in roots:
+        p = Path(root) / rel_tools
+        key = str(p).lower()
+        if key not in seen:
+            seen.add(key)
+            if p.is_dir():
+                out.append(p)
+    installer = _REPO_ROOT / "installer" / "mariadb_client" / "extracted" / _MARIADB_VERSION_DIR / "bin"
+    if installer.is_dir():
+        out.append(installer)
+    return out
 
 
 def _bundled_lib_dir() -> Optional[Path]:
-    if sys.platform != "win32":
-        return None
-    if _BUNDLED_MARIADB_BIN.is_dir():
-        return _BUNDLED_MARIADB_BIN
-    return None
+    candidates = _mariadb_bin_candidates()
+    return candidates[0] if candidates else None
 
 
 def _has_mariadb_connector() -> bool:

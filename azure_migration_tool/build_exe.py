@@ -184,6 +184,41 @@ def build_pyinstaller(app_dir: Path, console: bool = False) -> bool:
             "  [WARN] AzCopy not bundled — run installer\\download_azcopy.ps1 before build "
             "(blob upload will require a system AzCopy install)."
         )
+
+    # MariaDB client (MyDumper DLLs / mysql.exe) — run installer/download_mariadb_client.ps1
+    maria_candidates = (
+        app_dir / 'tools' / 'mariadb_client',
+        app_dir / 'installer' / 'mariadb_client',
+    )
+    for maria_dir in maria_candidates:
+        mysql_exe = maria_dir / 'extracted' / 'mariadb-10.11.10-winx64' / 'bin' / 'mysql.exe'
+        if mysql_exe.is_file():
+            datas_list.append((str(maria_dir), 'tools/mariadb_client'))
+            print(f"  [OK] Bundling MariaDB client: {mysql_exe}")
+            break
+    else:
+        print(
+            "  [WARN] MariaDB client not bundled — run installer\\download_mariadb_client.ps1 "
+            "before build (Mydumper tab / MySQL TLS)."
+        )
+
+    # MyDumper / MyLoader — run installer/download_mydumper.ps1 when Windows ZIP URL or exes present
+    mydumper_candidates = (
+        app_dir / 'tools' / 'mydumper',
+        app_dir / 'installer' / 'mydumper',
+    )
+    for my_dir in mydumper_candidates:
+        md = my_dir / 'mydumper.exe'
+        ml = my_dir / 'myloader.exe'
+        if md.is_file() and ml.is_file():
+            datas_list.append((str(my_dir), 'tools/mydumper'))
+            print(f"  [OK] Bundling MyDumper: {md}")
+            break
+    else:
+        print(
+            "  [WARN] MyDumper not bundled — run installer\\download_mydumper.ps1 "
+            "(set mydumper_windows.url or place exes in installer\\mydumper)."
+        )
     
     # Add gui, setup, backup, and src folders
     for subdir in ['gui', 'setup', 'backup', 'src']:

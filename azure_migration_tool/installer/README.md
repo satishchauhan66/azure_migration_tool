@@ -46,6 +46,8 @@ This folder contains a **separate installer flow** that does not change the exis
 | **Java 17** | Run `.\installer\download_java.ps1` then build, or use `.\installer\build_installer.ps1 -IncludeJava` | DB2 Compare (Schema/Data) tabs |
 | **AzCopy v10** | Downloaded automatically by `build_installer.ps1`, or run `.\installer\download_azcopy.ps1` | Local Backup → Blob upload (required) |
 | **Azure CLI** | Downloaded automatically by `build_installer.ps1`, or run `.\installer\download_azure_cli.ps1` | `az login` for Azure AD / Managed Identity blob uploads |
+| **MariaDB client** | `.\installer\download_mariadb_client.ps1` or `build_installer.ps1` | Mydumper tab (libmysql / `mysql.exe`); bundled under `tools\mariadb_client` |
+| **MyDumper / MyLoader** | `.\installer\download_mydumper.ps1` + exes or `mydumper_windows.url` | Mydumper tab; bundled under `tools\mydumper` when exes are present |
 
 **ODBC:** The folder `installer/odbc/` can contain `msodbcsql18_x64.msi`. If present, the installer bundles it and runs it during setup. Download from https://go.microsoft.com/fwlink/?linkid=2249006 or let `build_installer.ps1` download it.
 
