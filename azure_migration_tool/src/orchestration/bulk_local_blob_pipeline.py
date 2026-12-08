@@ -879,13 +879,12 @@ def _execute_database_pipelines(
 
 def _apply_organization_defaults(job: Dict[str, Any]) -> None:
     try:
-        from gui.utils.org_settings import load_org_settings
+        from gui.utils.org_settings import effective_default_backup_unc_path
     except ImportError:
-        from azure_migration_tool.gui.utils.org_settings import load_org_settings
-    org = load_org_settings()
+        from azure_migration_tool.gui.utils.org_settings import effective_default_backup_unc_path
     local = job.setdefault("local_backup", {})
     if not (local.get("path") or local.get("local_backup_path") or "").strip():
-        unc = (org.get("default_backup_unc_path") or "").strip()
+        unc = effective_default_backup_unc_path()
         if unc:
             local["path"] = unc
     blob = job.setdefault("blob", {})

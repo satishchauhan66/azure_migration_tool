@@ -75,6 +75,34 @@ class PrerequisitesToolTab:
             "blob_container": (mw.shared_blob_container.get() or "").strip(),
         }
 
+    @staticmethod
+    def _backup_unc_from_row_only(row: Dict[str, Any]) -> str:
+        try:
+            from azure_migration_tool.src.orchestration.job_spreadsheet import (
+                backup_unc_from_prerequisite_row,
+            )
+        except ImportError:
+            from src.orchestration.job_spreadsheet import backup_unc_from_prerequisite_row
+        return backup_unc_from_prerequisite_row(row)
+
+    @staticmethod
+    def _migration_backup_unc(row: Dict[str, Any]) -> str:
+        stored = PrerequisitesToolTab._backup_unc_from_row_only(row)
+        if stored:
+            return stored
+        try:
+            from gui.utils.org_settings import effective_default_backup_unc_path
+        except ImportError:
+            from azure_migration_tool.gui.utils.org_settings import effective_default_backup_unc_path
+        return effective_default_backup_unc_path()
+
+    @staticmethod
+    def _normalize_row_backup_fields(row: Dict[str, Any]) -> None:
+        unc = PrerequisitesToolTab._backup_unc_from_row_only(row)
+        if unc:
+            row["backup_unc_path"] = unc
+            row["local_backup_path"] = unc
+
     def _create_widgets(self) -> None:
         shell = ttk.Frame(self.frame)
         shell.pack(fill=tk.BOTH, expand=True)
@@ -263,6 +291,7 @@ class PrerequisitesToolTab:
 
     def _add_row_from_dict(self, row: Dict[str, Any]) -> str:
         merged = merge_row_with_defaults(row, self._blob_defaults())
+        self._normalize_row_backup_fields(merged)
         iid = str(uuid4())
         self._rows[iid] = merged
         self._refresh_tree_row(iid)
@@ -350,13 +379,20 @@ class PrerequisitesToolTab:
             self._results.pop(iid, None)
             self.tree.delete(iid)
 
-    def _open_row_editor(self, title: str, initial: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, str]]:
+    def _open_row_editor(
+        self,
+        title: str,
+        initial: Optional[Dict[str, Any]] = None,
+        *,
+        multi_add: bool = False,
+    ):
         return open_prerequisites_row_dialog(
             self.frame,
             self.main_window,
             title=title,
             initial=initial,
             get_blob_defaults=self._blob_defaults,
+            multi_add=multi_add,
         )
 
     def _add_row_dialog(self) -> None:
@@ -373,9 +409,14 @@ class PrerequisitesToolTab:
                 "src_user": self.main_window.shared_src_user.get(),
             }
         )
-        data = self._open_row_editor("Add prerequisite row", defaults)
-        if data:
-            self._add_row_from_dict(data)
+        data = self._open_row_editor("Add prerequisite rows", defaults, multi_add=True)
+        if not data:
+            return
+        rows = data if isinstance(data, list) else [data]
+        for row in rows:
+            self._add_row_from_dict(row)
+        if len(rows) > 1:
+            self.status_var.set(f"Added {len(rows)} row(s).")
 
     def _edit_row_dialog(self) -> None:
         sel = self.tree.selection()
@@ -386,6 +427,7 @@ class PrerequisitesToolTab:
         data = self._open_row_editor("Edit prerequisite row", dict(self._rows.get(iid) or {}))
         if data:
             merged = merge_row_with_defaults(data, self._blob_defaults())
+            self._normalize_row_backup_fields(merged)
             self._rows[iid] = merged
             self._results.pop(iid, None)
             self._refresh_tree_row(iid)
@@ -403,6 +445,11 @@ class PrerequisitesToolTab:
         else:
             row = self._rows.get(iid, {})
             self._append_log(f"Row: {row.get('row_label') or iid}")
+            unc = self._backup_unc_from_row_only(row)
+            if unc:
+                self._append_log(f"Backup UNC (from row): {unc}")
+            else:
+                self._append_log("Backup UNC: not set on this row (Edit… to add in Backup UNC section).")
             self._append_log("Not checked yet — use Run quick check (all).")
 
     def _run_baseline(self) -> None:
@@ -534,10 +581,18 @@ class PrerequisitesToolTab:
         import re
         from uuid import uuid4
 
+        row = dict(row)
+        backup_unc = self._migration_backup_unc(row)
+        if backup_unc:
+            row["backup_unc_path"] = backup_unc
+            row["local_backup_path"] = backup_unc
+
         label = str(row.get("row_label") or row.get("src_db") or "db").strip()
         safe = re.sub(r"[^\w\-]+", "-", label).strip("-")[:32] or "db"
         jid = f"preq-{uuid4().hex[:8]}-{safe}"
-        job = prerequisite_row_to_job(dict(row), job_id=jid)
+        job = prerequisite_row_to_job(row, job_id=jid)
+        if backup_unc:
+            job.setdefault("local_backup", {})["path"] = backup_unc
         if project_path:
             job["project_path"] = project_path
         job["_run_origin"] = "mcp"
@@ -630,7 +685,13 @@ class PrerequisitesToolTab:
             report = validate_prepared_job(prepared)
             for issue in report.get("issues") or []:
                 label = row.get("row_label") or row.get("src_db")
-                blockers.append(f"{label}: {issue}")
+                msg = str(issue)
+                if "local_backup.path" in msg and not self._backup_unc_from_row_only(dict(row)):
+                    msg = (
+                        f"{msg} — set Backup UNC / folder in Add/Edit… on this row "
+                        "(not only Organization setup)."
+                    )
+                blockers.append(f"{label}: {msg}")
             bundles.append((dict(row), prepared))
         if blockers:
             messagebox.showerror(

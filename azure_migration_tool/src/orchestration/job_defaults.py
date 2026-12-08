@@ -10,14 +10,17 @@ from typing import Any, Dict
 
 def _apply_organization_defaults(job: Dict[str, Any]) -> None:
     try:
-        from gui.utils.org_settings import load_org_settings
+        from gui.utils.org_settings import effective_default_backup_unc_path, load_org_settings
     except ImportError:
-        from azure_migration_tool.gui.utils.org_settings import load_org_settings
+        from azure_migration_tool.gui.utils.org_settings import (
+            effective_default_backup_unc_path,
+            load_org_settings,
+        )
 
     org = load_org_settings()
     local = job.setdefault("local_backup", {})
     if _is_empty(local.get("path")) and _is_empty(local.get("local_backup_path")):
-        unc = (org.get("default_backup_unc_path") or "").strip()
+        unc = effective_default_backup_unc_path()
         if unc:
             local["path"] = unc
     blob = job.setdefault("blob", {})

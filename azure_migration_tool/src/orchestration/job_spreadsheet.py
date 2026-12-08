@@ -316,6 +316,15 @@ def _merge_rows_to_job(rows: Sequence[Dict[str, str]]) -> Dict[str, Any]:
     return job
 
 
+def backup_unc_from_prerequisite_row(row: Dict[str, Any]) -> str:
+    """Backup folder UNC from a Prerequisites grid row (Add/Edit dialog fields)."""
+    for key in ("backup_unc_path", "local_backup_path", "backup_path"):
+        v = _cell_str(row.get(key))
+        if v.strip():
+            return v.strip()
+    return ""
+
+
 def _prerequisite_row_to_canonical(row: Dict[str, Any]) -> Dict[str, str]:
     """Map a Prerequisites tool row to worker job spreadsheet columns."""
     mapped: Dict[str, str] = {c: "" for c in CANONICAL_COLUMNS}
@@ -328,10 +337,7 @@ def _prerequisite_row_to_canonical(row: Dict[str, Any]) -> Dict[str, str]:
     mapped["source_user"] = cell("src_user")
     mapped["source_password"] = cell("src_password")
     mapped["database"] = cell("src_db")
-    backup_path = (
-        cell("backup_unc_path") or cell("local_backup_path") or cell("backup_path")
-    )
-    mapped["local_backup_path"] = backup_path
+    mapped["local_backup_path"] = backup_unc_from_prerequisite_row(row)
     mapped["restore_server"] = cell("dest_server")
     mapped["restore_auth"] = cell("dest_auth") or "entra_mfa"
     mapped["restore_user"] = cell("dest_user")
@@ -390,6 +396,11 @@ def prerequisite_row_to_job(
         job.setdefault("restore_target", {})["database"] = dest_db
     if src_db and dest_db and src_db != dest_db:
         job["database_map"] = {src_db: dest_db}
+    backup_unc = backup_unc_from_prerequisite_row(row)
+    if backup_unc:
+        local = job.setdefault("local_backup", {})
+        if isinstance(local, dict):
+            local["path"] = backup_unc
     return job
 
 

@@ -82,8 +82,16 @@ def save_org_settings(
     get_org_settings_path().write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
+def effective_default_backup_unc_path() -> str:
+    """Backup folder UNC for SQL Server BACKUP (org setting, else shared default)."""
+    unc = (load_org_settings().get("default_backup_unc_path") or "").strip()
+    if unc:
+        return unc
+    return (DEFAULT_SHARED_BACKUP_ROOT or "").strip()
+
+
 def org_backup_path_configured() -> bool:
-    return bool((load_org_settings().get("default_backup_unc_path") or "").strip())
+    return bool(effective_default_backup_unc_path())
 
 
 def org_settings_summary() -> str:

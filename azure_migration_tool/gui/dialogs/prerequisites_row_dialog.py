@@ -3,9 +3,28 @@
 
 from __future__ import annotations
 
+import threading
 import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional, Union
+
+try:
+    from gui.utils.database_utils import list_databases
+except ImportError:
+    from azure_migration_tool.gui.utils.database_utils import list_databases
+
+try:
+    from gui.widgets.source_target_db_mapping import SourceTargetDbMappingFrame
+except ImportError:
+    from azure_migration_tool.gui.widgets.source_target_db_mapping import SourceTargetDbMappingFrame
+
+try:
+    from src.utils.sql_server_name import sanitize_sql_server_name, validate_sql_server_name
+except ImportError:
+    from azure_migration_tool.src.utils.sql_server_name import (
+        sanitize_sql_server_name,
+        validate_sql_server_name,
+    )
 
 try:
     from gui.widgets.connection_widget import ConnectionWidget
@@ -61,7 +80,8 @@ def open_prerequisites_row_dialog(
     title: str = "Prerequisite row",
     initial: Optional[Dict[str, Any]] = None,
     get_blob_defaults: Optional[Callable[[], Dict[str, str]]] = None,
-) -> Optional[Dict[str, str]]:
+    multi_add: bool = False,
+) -> Union[Optional[Dict[str, str]], Optional[List[Dict[str, str]]]]:
     initial = dict(initial or {})
     blob_defaults_fn = get_blob_defaults or (lambda: {})
 
@@ -70,7 +90,7 @@ def open_prerequisites_row_dialog(
     dlg.transient(parent.winfo_toplevel())
     dlg.grab_set()
     dlg.minsize(620, 480)
-    dlg.geometry("680x560")
+    dlg.geometry("720x680" if multi_add else "680x560")
 
     shell = ttk.Frame(dlg)
     shell.pack(fill=tk.BOTH, expand=True)
@@ -118,7 +138,7 @@ def open_prerequisites_row_dialog(
 
     src_frame = ttk.LabelFrame(body, text="Source", padding=8)
     src_frame.pack(fill=tk.X, pady=4)
-    ConnectionWidget(
+    src_widget = ConnectionWidget(
         src_frame,
         src_server,
         src_db,
@@ -127,7 +147,91 @@ def open_prerequisites_row_dialog(
         src_password,
         label_text="",
         row_start=0,
+        server_only=multi_add,
     )
+
+    db_mapping: Optional[SourceTargetDbMappingFrame] = None
+    if multi_add:
+        map_hint = tk.Label(
+            src_frame,
+            text="Load databases from the source server, tick rows, and edit destination names "
+            "(same pattern as MI PITR bulk).",
+            fg="gray",
+            wraplength=560,
+            justify=tk.LEFT,
+        )
+        map_hint.grid(row=src_widget.grid_last_row + 1, column=0, columnspan=2, sticky=tk.W, pady=(6, 4))
+        load_row = ttk.Frame(src_frame)
+        load_row.grid(row=src_widget.grid_last_row + 2, column=0, columnspan=2, sticky=tk.W, pady=(0, 4))
+        db_mapping = SourceTargetDbMappingFrame(
+            src_frame,
+            title="Databases for this batch (tick to include)",
+        )
+        db_mapping.grid(
+            row=src_widget.grid_last_row + 3,
+            column=0,
+            columnspan=2,
+            sticky=tk.NSEW,
+            pady=(0, 4),
+        )
+        src_frame.rowconfigure(src_widget.grid_last_row + 3, weight=1)
+
+        def _load_source_databases() -> None:
+            raw_server = (src_server.get() or "").strip()
+            server = sanitize_sql_server_name(raw_server)
+            if server != raw_server:
+                src_server.set(server)
+            auth = (src_auth.get() or "windows").strip()
+            user = (src_user.get() or "").strip()
+            password = src_password.get()
+            if not server:
+                messagebox.showwarning("Source", "Enter source server first.", parent=dlg)
+                return
+            try:
+                server = validate_sql_server_name(server)
+                if server != (src_server.get() or ""):
+                    src_server.set(server)
+            except ValueError as exc:
+                messagebox.showerror("Source", str(exc), parent=dlg)
+                return
+            if auth in ("entra_mfa", "entra_password", "sql") and not user:
+                messagebox.showwarning("Source", f"User is required for {auth}.", parent=dlg)
+                return
+            if auth in ("entra_password", "sql") and not password:
+                messagebox.showwarning("Source", f"Password is required for {auth}.", parent=dlg)
+                return
+            load_btn.configure(state=tk.DISABLED, text="Loading…")
+
+            def work() -> None:
+                try:
+                    names = list_databases(server, auth, user, password, tk_root=dlg)
+                except Exception as ex:
+                    err = str(ex)
+
+                    def fail() -> None:
+                        load_btn.configure(state=tk.NORMAL, text="Load databases")
+                        messagebox.showerror("Source", err, parent=dlg)
+
+                    dlg.after(0, fail)
+                    return
+
+                def ok() -> None:
+                    load_btn.configure(state=tk.NORMAL, text="Load databases")
+                    if db_mapping is not None:
+                        db_mapping.set_databases(names)
+                    if not names:
+                        messagebox.showinfo(
+                            "Source",
+                            "No databases returned (system DBs may be hidden).",
+                            parent=dlg,
+                        )
+
+                dlg.after(0, ok)
+
+            threading.Thread(target=work, daemon=True).start()
+
+        load_btn = ttk.Button(load_row, text="Load databases", command=_load_source_databases)
+        load_btn.pack(side=tk.LEFT)
 
     dest_frame = ttk.LabelFrame(body, text="Destination", padding=8)
     dest_frame.pack(fill=tk.X, pady=4)
@@ -156,16 +260,24 @@ def open_prerequisites_row_dialog(
         justify=tk.LEFT,
     ).grid(row=dest_widget.grid_last_row + 2, column=0, columnspan=2, sticky=tk.W, pady=(4, 0))
 
-    opt_frame = ttk.LabelFrame(body, text="Optional (local backup path)", padding=8)
-    opt_frame.pack(fill=tk.X, pady=4)
-    backup_path_var = tk.StringVar(
-        value=str(
-            initial.get("backup_unc_path")
-            or initial.get("local_backup_path")
-            or initial.get("backup_path")
-            or ""
-        )
+    opt_frame = ttk.LabelFrame(
+        body,
+        text="Backup UNC / folder (used for migration — written to each row you add)",
+        padding=8,
     )
+    opt_frame.pack(fill=tk.X, pady=4)
+    def _initial_backup_unc() -> str:
+        for key in ("backup_unc_path", "local_backup_path", "backup_path"):
+            v = str(initial.get(key) or "").strip()
+            if v:
+                return v
+        try:
+            from gui.utils.org_settings import effective_default_backup_unc_path
+        except ImportError:
+            from azure_migration_tool.gui.utils.org_settings import effective_default_backup_unc_path
+        return effective_default_backup_unc_path()
+
+    backup_path_var = tk.StringVar(value=_initial_backup_unc())
     ttk.Label(opt_frame, text="Backup UNC / folder (source SQL):").pack(anchor=tk.W)
     ttk.Entry(opt_frame, textvariable=backup_path_var, width=70).pack(fill=tk.X, pady=(2, 0))
     tk.Label(
@@ -382,35 +494,33 @@ def open_prerequisites_row_dialog(
     ttk.Button(prof_row, text="Save…", width=6, command=_save_profile_click).pack(side=tk.LEFT, padx=2)
     ttk.Button(prof_row, text="Del", width=4, command=_delete_profile_click).pack(side=tk.LEFT, padx=2)
 
-    out: Dict[str, Optional[Dict[str, str]]] = {"value": None}
+    out: Dict[str, Any] = {"value": None}
 
-    def _collect() -> Optional[Dict[str, str]]:
+    def _collect_shared() -> Optional[Dict[str, str]]:
         data = {
             "row_label": label_var.get().strip(),
             "src_server": src_server.get().strip(),
-            "src_db": src_db.get().strip(),
             "src_auth": src_auth.get().strip(),
             "src_user": src_user.get().strip(),
             "src_password": src_password.get(),
             "dest_server": dest_server.get().strip(),
-            "dest_db": dest_db.get().strip(),
             "dest_auth": dest_auth.get().strip(),
             "dest_user": dest_user.get().strip(),
             "dest_password": dest_password.get(),
         }
-        if not data["src_server"] or not data["src_db"] or not data["dest_server"]:
+        if not data["src_server"] or not data["dest_server"]:
             messagebox.showwarning(
                 "Row",
-                "Source server/database and destination server are required.",
+                "Source server and destination server are required.",
                 parent=dlg,
             )
             return None
         data["dest_managed_instance"] = dest_mi_var.get()
         bp = backup_path_var.get().strip()
+        data["backup_unc_path"] = bp
         if bp:
-            data["backup_unc_path"] = bp
+            data["local_backup_path"] = bp
         if resolve_blob_preset_id(blob_preset_var.get()) == ORG_BLOB_PRESET_ID:
-            # Leave blob keys empty so merge uses org defaults at runtime
             return data
         data.update(
             {
@@ -422,7 +532,46 @@ def open_prerequisites_row_dialog(
         )
         return data
 
+    def _collect() -> Optional[Dict[str, str]]:
+        base = _collect_shared()
+        if not base:
+            return None
+        data = dict(base)
+        data["src_db"] = src_db.get().strip()
+        data["dest_db"] = dest_db.get().strip()
+        if not data["src_db"]:
+            messagebox.showwarning(
+                "Row",
+                "Source database is required.",
+                parent=dlg,
+            )
+            return None
+        return data
+
     def _ok() -> None:
+        if multi_add:
+            base = _collect_shared()
+            if not base:
+                return
+            pairs = (db_mapping.get_checked_pairs() if db_mapping else [])
+            if not pairs:
+                messagebox.showwarning(
+                    "Row",
+                    "Load source databases and tick at least one row to add.",
+                    parent=dlg,
+                )
+                return
+            rows: List[Dict[str, str]] = []
+            batch_label = base.get("row_label") or ""
+            for src_name, dest_name in pairs:
+                row = dict(base)
+                row["src_db"] = src_name
+                row["dest_db"] = dest_name
+                row["row_label"] = batch_label or f"{src_name} → {dest_name}"
+                rows.append(row)
+            out["value"] = rows
+            dlg.destroy()
+            return
         data = _collect()
         if data:
             out["value"] = data
@@ -433,7 +582,7 @@ def open_prerequisites_row_dialog(
 
     btns = ttk.Frame(dlg, padding=(10, 0, 10, 10))
     btns.pack(fill=tk.X)
-    ttk.Button(btns, text="OK", command=_ok).pack(side=tk.RIGHT, padx=4)
+    ttk.Button(btns, text="Add rows" if multi_add else "OK", command=_ok).pack(side=tk.RIGHT, padx=4)
     ttk.Button(btns, text="Cancel", command=_cancel).pack(side=tk.RIGHT)
 
     dlg.wait_window()
