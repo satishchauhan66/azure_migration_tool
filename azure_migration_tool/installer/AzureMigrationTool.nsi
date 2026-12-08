@@ -146,6 +146,32 @@ Function upv_run_currentuser
 upv_run_currentuser_done:
 FunctionEnd
 
+; Copy migration tools to ProgramData only on all-users (elevated) installs.
+; Per-user setups keep tools under $INSTDIR\tools (avoids ~100 write errors under ProgramData).
+Function PublishSharedMigrationTools
+  ${if} $MultiUser.InstallMode != "AllUsers"
+    DetailPrint "Per-user install: shared tools stay under the application folder."
+    Return
+  ${endif}
+  CreateDirectory "$COMMONAPPDATA\AzureMigrationTool\tools"
+  DetailPrint "Preparing ProgramData migration tools (all users)..."
+  ExecWait '"$WINDIR\System32\icacls.exe" "$COMMONAPPDATA\AzureMigrationTool" /inheritance:e /grant Users:(OI)(CI)M /T' $0
+  !ifdef HAVE_MARIADB_CLIENT
+  IfFileExists "$INSTDIR\tools\mariadb_client\*.*" 0 publish_skip_maria
+  DetailPrint "Publishing MariaDB client to ProgramData..."
+  CreateDirectory "$COMMONAPPDATA\AzureMigrationTool\tools\mariadb_client"
+  ExecWait '"$WINDIR\System32\robocopy.exe" "$INSTDIR\tools\mariadb_client" "$COMMONAPPDATA\AzureMigrationTool\tools\mariadb_client" /E /IS /IT /R:2 /W:2 /NFL /NDL /NJH /NJS /NC /NS /NP' $0
+publish_skip_maria:
+  !endif
+  !ifdef HAVE_MYDUMPER
+  IfFileExists "$INSTDIR\tools\mydumper\mydumper.exe" 0 publish_skip_md
+  DetailPrint "Publishing MyDumper to ProgramData..."
+  CreateDirectory "$COMMONAPPDATA\AzureMigrationTool\tools\mydumper"
+  ExecWait '"$WINDIR\System32\robocopy.exe" "$INSTDIR\tools\mydumper" "$COMMONAPPDATA\AzureMigrationTool\tools\mydumper" /E /IS /IT /R:2 /W:2 /NFL /NDL /NJH /NJS /NC /NS /NP' $0
+publish_skip_md:
+  !endif
+FunctionEnd
+
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MULTIUSER_PAGE_INSTALLMODE
 !insertmacro MUI_PAGE_DIRECTORY
@@ -228,28 +254,20 @@ Section "MainSection" SEC01
   RMDir /r "$INSTDIR\tools\mariadb_client"
   SetOutPath "$INSTDIR\tools"
   File /r "${MARIADB_CLIENT_DIR}"
-  DetailPrint "Publishing MariaDB client for all users (ProgramData)..."
-  CreateDirectory "$COMMONAPPDATA\AzureMigrationTool\tools"
-  RMDir /r "$COMMONAPPDATA\AzureMigrationTool\tools\mariadb_client"
-  SetOutPath "$COMMONAPPDATA\AzureMigrationTool\tools"
-  File /r "${MARIADB_CLIENT_DIR}"
   SetOutPath "$INSTDIR"
   !endif
 
   !ifdef HAVE_MYDUMPER
   DetailPrint "Installing bundled MyDumper / MyLoader..."
+  CreateDirectory "$INSTDIR\tools\mydumper"
   SetOutPath "$INSTDIR\tools\mydumper"
-  File "${MYDUMPER_DIR}\mydumper.exe"
-  File "${MYDUMPER_DIR}\myloader.exe"
-  File /nonfatal "${MYDUMPER_DIR}\*.dll"
-  DetailPrint "Publishing migration engine for all users (ProgramData)..."
-  CreateDirectory "$COMMONAPPDATA\AzureMigrationTool\tools\mydumper"
-  SetOutPath "$COMMONAPPDATA\AzureMigrationTool\tools\mydumper"
   File "${MYDUMPER_DIR}\mydumper.exe"
   File "${MYDUMPER_DIR}\myloader.exe"
   File /nonfatal "${MYDUMPER_DIR}\*.dll"
   SetOutPath "$INSTDIR"
   !endif
+
+  Call PublishSharedMigrationTools
 
   ; Registry + uninstall (hive follows install mode; stable id for in-place upgrades)
   ${if} $MultiUser.InstallMode == "AllUsers"
@@ -308,8 +326,10 @@ Section "Uninstall"
   Delete "$INSTDIR\tools\mydumper\*.dll"
   RMDir "$INSTDIR\tools\mydumper"
   RMDir "$INSTDIR\tools"
-  RMDir /r "$COMMONAPPDATA\AzureMigrationTool\tools"
-  RMDir "$COMMONAPPDATA\AzureMigrationTool"
+  ${if} $MultiUser.InstallMode == "AllUsers"
+    RMDir /r "$COMMONAPPDATA\AzureMigrationTool\tools"
+    RMDir "$COMMONAPPDATA\AzureMigrationTool"
+  ${endif}
   RMDir /r "$INSTDIR\java"
   RMDir "$INSTDIR"
 

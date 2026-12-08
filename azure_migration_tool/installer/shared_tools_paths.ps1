@@ -24,7 +24,7 @@ function Set-SharedMigrationToolsAcl {
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) { return }
   try {
-        & icacls $Path /grant "Users:(OI)(CI)RX" /T 2>$null | Out-Null
+        & icacls $Path /inheritance:e /grant "Users:(OI)(CI)M" /T 2>$null | Out-Null
     } catch {
         # Non-fatal if icacls unavailable
     }
