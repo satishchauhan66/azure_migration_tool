@@ -224,11 +224,14 @@ Section "MainSection" SEC01
 
   !ifdef HAVE_MARIADB_CLIENT
   DetailPrint "Installing bundled MariaDB client (MySQL/Mydumper)..."
-  SetOutPath "$INSTDIR\tools\mariadb_client"
+  ; File /r includes the top-level folder name — SetOutPath must be the parent (not ...\mariadb_client).
+  RMDir /r "$INSTDIR\tools\mariadb_client"
+  SetOutPath "$INSTDIR\tools"
   File /r "${MARIADB_CLIENT_DIR}"
   DetailPrint "Publishing MariaDB client for all users (ProgramData)..."
   CreateDirectory "$COMMONAPPDATA\AzureMigrationTool\tools"
-  SetOutPath "$COMMONAPPDATA\AzureMigrationTool\tools\mariadb_client"
+  RMDir /r "$COMMONAPPDATA\AzureMigrationTool\tools\mariadb_client"
+  SetOutPath "$COMMONAPPDATA\AzureMigrationTool\tools"
   File /r "${MARIADB_CLIENT_DIR}"
   SetOutPath "$INSTDIR"
   !endif
