@@ -1032,10 +1032,10 @@ class SchemaValidationTab:
         self.src_user_var = self.main_window.shared_src_user
         self.src_password_var = self.main_window.shared_src_password
         
-        # DB type, port, and schema for DB2 support
-        self.src_db_type_var = tk.StringVar(value="sqlserver")
-        self.src_port_var = tk.StringVar(value="50000")
-        self.src_schema_var = tk.StringVar(value="")
+        # DB type, port, schema — shared with Data Validation tab
+        self.src_db_type_var = self.main_window.shared_src_db_type
+        self.src_port_var = self.main_window.shared_src_port
+        self.src_schema_var = self.main_window.shared_src_schema
         
         # Create connection widget for source
         from gui.widgets.connection_widget import ConnectionWidget
@@ -1064,10 +1064,9 @@ class SchemaValidationTab:
         self.dest_user_var = self.main_window.shared_dest_user
         self.dest_password_var = self.main_window.shared_dest_password
         
-        # DB type, port, and schema for DB2 support
-        self.dest_db_type_var = tk.StringVar(value="sqlserver")
-        self.dest_port_var = tk.StringVar(value="50000")
-        self.dest_schema_var = tk.StringVar(value="")
+        self.dest_db_type_var = self.main_window.shared_dest_db_type
+        self.dest_port_var = self.main_window.shared_dest_port
+        self.dest_schema_var = self.main_window.shared_dest_schema
         
         # Create connection widget for destination
         from gui.widgets.connection_widget import ConnectionWidget

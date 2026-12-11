@@ -12,6 +12,7 @@ import sys
 import pyodbc
 import json
 from datetime import datetime
+from typing import List, Optional, Tuple
 
 # Add parent directories to path
 parent_dir = Path(__file__).parent.parent.parent.parent
@@ -32,6 +33,7 @@ from gui.utils.compare_keys import (
     fetch_sqlserver_column_names,
     fetch_sqlserver_pk_columns,
     fetch_sqlserver_rows_matching_composite_keys,
+    fetch_mysql_rows_matching_composite_keys,
     fetch_mysql_column_names,
     fetch_mysql_pk_columns,
     format_compare_key_override,
@@ -45,6 +47,20 @@ from gui.utils.compare_keys import (
     sample_key_duplicate_stats,
     sqlserver_order_by_clause,
 )
+try:
+    from src.migration.mydumper_migration import (
+        MysqlEndpoint,
+        analyze_mysql_table_dependencies,
+        format_mysql_table_dependencies_report,
+        run_mysql_table_remigration,
+    )
+except ImportError:
+    from azure_migration_tool.src.migration.mydumper_migration import (
+        MysqlEndpoint,
+        analyze_mysql_table_dependencies,
+        format_mysql_table_dependencies_report,
+        run_mysql_table_remigration,
+    )
 
 # Import log console for streaming logs
 try:
@@ -84,6 +100,9 @@ def is_driver_missing_error(error_msg: str) -> bool:
     return any(indicator in error_str for indicator in driver_error_indicators)
 
 
+ROW_BY_ROW_MAX_DISCREPANCIES = 100
+
+
 class DataValidationTab:
     """Data validation (row comparison) tab."""
     
@@ -91,6 +110,7 @@ class DataValidationTab:
         self.main_window = main_window
         self.frame = ttk.Frame(parent)
         self.project_path = None
+        self._validation_cancel = threading.Event()
         
         self._create_widgets()
         
@@ -148,16 +168,19 @@ class DataValidationTab:
         except Exception:
             pass
     
-    def _update_progress(self, current: int, total: int, text: str = ""):
+    def _update_progress(
+        self, current: int, total: int, text: str = "", *, update_bar: bool = True
+    ):
         """Update progress bar (thread-safe)."""
         def update():
             try:
                 if total > 0:
                     percent = (current / total) * 100
-                    self.progress_var.set(percent)
+                    if update_bar:
+                        self.progress_var.set(percent)
                     if text:
                         self.progress_text.config(text=text)
-                    else:
+                    elif update_bar:
                         self.progress_text.config(text=f"Progress: {current}/{total} ({percent:.1f}%)")
             except Exception:
                 pass
@@ -250,10 +273,10 @@ class DataValidationTab:
         self.src_user_var = self.main_window.shared_src_user
         self.src_password_var = self.main_window.shared_src_password
         
-        # DB type, port, and schema for DB2 support
-        self.src_db_type_var = tk.StringVar(value="sqlserver")
-        self.src_port_var = tk.StringVar(value="50000")
-        self.src_schema_var = tk.StringVar(value="")
+        # DB type, port, schema — shared with Schema Validation tab
+        self.src_db_type_var = self.main_window.shared_src_db_type
+        self.src_port_var = self.main_window.shared_src_port
+        self.src_schema_var = self.main_window.shared_src_schema
         
         # Create connection widget for source
         from gui.widgets.connection_widget import ConnectionWidget
@@ -282,10 +305,9 @@ class DataValidationTab:
         self.dest_user_var = self.main_window.shared_dest_user
         self.dest_password_var = self.main_window.shared_dest_password
         
-        # DB type, port, and schema for DB2 support
-        self.dest_db_type_var = tk.StringVar(value="sqlserver")
-        self.dest_port_var = tk.StringVar(value="50000")
-        self.dest_schema_var = tk.StringVar(value="")
+        self.dest_db_type_var = self.main_window.shared_dest_db_type
+        self.dest_port_var = self.main_window.shared_dest_port
+        self.dest_schema_var = self.main_window.shared_dest_schema
         
         # Create connection widget for destination
         from gui.widgets.connection_widget import ConnectionWidget
@@ -359,6 +381,34 @@ class DataValidationTab:
         self.use_exact_count_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(options_frame, text="Use Exact COUNT(*) (slower but more accurate)", 
                        variable=self.use_exact_count_var).pack(anchor=tk.W, pady=5)
+
+        self.row_by_row_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            options_frame,
+            text="Row-by-row compare (table name optional — blank compares all tables)",
+            variable=self.row_by_row_var,
+            command=self._toggle_row_by_row_options,
+        ).pack(anchor=tk.W, pady=(8, 2))
+        self.row_by_row_hint = tk.Label(
+            options_frame,
+            text="Compares every row by key (PK or override below). Use after mysqldump / logical migration. "
+            "Leave table name empty to run on all source tables (can take a long time). Turns on exact counts.",
+            font=("Arial", 8),
+            fg="gray",
+            wraplength=520,
+        )
+        self.row_by_row_hint.pack(anchor=tk.W)
+        self.row_by_row_batch_row = ttk.Frame(options_frame)
+        tk.Label(self.row_by_row_batch_row, text="Rows per batch:").pack(side=tk.LEFT)
+        self.row_by_row_batch_var = tk.IntVar(value=500)
+        ttk.Spinbox(
+            self.row_by_row_batch_row,
+            from_=50,
+            to=5000,
+            width=6,
+            textvariable=self.row_by_row_batch_var,
+        ).pack(side=tk.LEFT, padx=6)
+        tk.Label(self.row_by_row_batch_row, text="(larger = faster, more memory)").pack(side=tk.LEFT)
         
         self.check_identity_reseed_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(options_frame, text="Check identity vs max ID (post-migration reseed risk)", 
@@ -413,6 +463,15 @@ class DataValidationTab:
         
         self.validate_btn = ttk.Button(btn_frame, text="Start Validation", command=self._start_validation, width=20)
         self.validate_btn.pack(side=tk.LEFT, padx=5)
+
+        self.cancel_btn = ttk.Button(
+            btn_frame,
+            text="Cancel",
+            command=self._request_validation_cancel,
+            width=12,
+            state=tk.DISABLED,
+        )
+        self.cancel_btn.pack(side=tk.LEFT, padx=5)
         
         self.bulk_validate_btn = ttk.Button(btn_frame, text="Start Bulk Validation", command=self._start_bulk_validation, 
                                             width=20, state=tk.DISABLED)
@@ -512,8 +571,11 @@ class DataValidationTab:
         
         self.treeview_sort_reverse = {}
         
+        self.results_tree.tag_configure("validation_fail", foreground="#b91c1c")
         self.results_tree.pack(fill=tk.BOTH, expand=True)
         self.results_tree.bind("<<TreeviewSelect>>", self._on_result_select)
+        self.results_tree.bind("<Double-1>", self._on_result_double_click)
+        self._remigrate_busy = False
         
         # Log output
         log_frame = ttk.LabelFrame(scrollable_frame, text="Validation Log", padding=10)
@@ -550,6 +612,72 @@ class DataValidationTab:
             table_name,
             **self._remap_settings(),
         )
+
+    def _qual_table_ref(self, schema: str, name: str, db_type: str) -> str:
+        t = (db_type or "sqlserver").strip().lower()
+        if is_mysql_db_type(t):
+            return mysql_table_ref(schema, name)
+        if t == "db2":
+            return f'"{schema}"."{name}"'
+        return f"[{schema}].[{name}]"
+
+    def _sqlserver_partition_row_count(self, cur, schema: str, name: str) -> int:
+        cur.execute(
+            """
+            SELECT SUM(p.rows)
+            FROM sys.partitions p
+            JOIN sys.tables t ON p.object_id = t.object_id
+            JOIN sys.schemas s ON t.schema_id = s.schema_id
+            WHERE s.name = ? AND t.name = ? AND p.index_id IN (0,1)
+            """,
+            (schema, name),
+        )
+        return int(cur.fetchone()[0] or 0)
+
+    def _mysql_row_count(
+        self,
+        cur,
+        schema: str,
+        name: str,
+        table_ref: str,
+        *,
+        use_exact: bool,
+    ) -> int:
+        if use_exact:
+            cur.execute(f"SELECT COUNT(*) FROM {table_ref}")
+            return int(cur.fetchone()[0])
+        cur.execute(
+            """
+            SELECT TABLE_ROWS FROM information_schema.TABLES
+            WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s
+            """,
+            (schema, name),
+        )
+        row = cur.fetchone()
+        fast = int(row[0]) if row and row[0] is not None else -1
+        if fast < 0:
+            cur.execute(f"SELECT COUNT(*) FROM {table_ref}")
+            return int(cur.fetchone()[0])
+        return fast
+
+    def _table_row_count(
+        self,
+        cur,
+        schema: str,
+        name: str,
+        table_ref: str,
+        db_type: str,
+        *,
+        use_exact: bool,
+    ) -> int:
+        if is_mysql_db_type(db_type):
+            return self._mysql_row_count(
+                cur, schema, name, table_ref, use_exact=use_exact
+            )
+        if use_exact:
+            cur.execute(f"SELECT COUNT(*) FROM {table_ref}")
+            return int(cur.fetchone()[0])
+        return self._sqlserver_partition_row_count(cur, schema, name)
 
     def _resolve_src_dest_table(
         self,
@@ -627,6 +755,520 @@ class DataValidationTab:
             
         return conn_str
 
+    def _set_validation_ui_busy(self, busy: bool) -> None:
+        def update() -> None:
+            try:
+                self.validate_btn.config(state=tk.DISABLED if busy else tk.NORMAL)
+                self.cancel_btn.config(state=tk.NORMAL if busy else tk.DISABLED)
+                if hasattr(self, "bulk_validate_btn"):
+                    if busy:
+                        self.bulk_validate_btn.config(state=tk.DISABLED)
+                    elif getattr(self, "excel_configs", None):
+                        self.bulk_validate_btn.config(state=tk.NORMAL)
+                    else:
+                        self.bulk_validate_btn.config(state=tk.DISABLED)
+            except Exception:
+                pass
+
+        try:
+            self.frame.after(0, update)
+        except Exception:
+            pass
+
+    def _request_validation_cancel(self) -> None:
+        self._validation_cancel.set()
+        self._log("Cancel requested — stopping after the current step...", logging.WARNING)
+        self._update_status("Cancelling validation...", "orange")
+
+    def _get_source_table_list(
+        self,
+        src_cur,
+        *,
+        src_db_type_l: str,
+        src_schema,
+        table_name: str,
+        context: dict,
+    ) -> List[str]:
+        """Tables to validate: one explicit name or all base tables on source."""
+        table_name = (table_name or "").strip()
+        if table_name:
+            self._log(f"Using specified table: {table_name}", logging.INFO, context)
+            return [table_name]
+
+        src_is_db2 = src_db_type_l == "db2"
+        src_is_mysql = is_mysql_db_type(src_db_type_l)
+        self._update_status("Querying for table list...", "blue")
+        self._log("Querying source database for table list...", logging.INFO, context)
+
+        if src_is_db2:
+            if src_schema:
+                src_cur.execute(
+                    """
+                    SELECT TABSCHEMA, TABNAME
+                    FROM SYSCAT.TABLES
+                    WHERE TYPE = 'T' AND TABSCHEMA = ?
+                    ORDER BY TABSCHEMA, TABNAME
+                    """,
+                    (src_schema,),
+                )
+            else:
+                src_cur.execute(
+                    """
+                    SELECT TABSCHEMA, TABNAME
+                    FROM SYSCAT.TABLES
+                    WHERE TYPE = 'T' AND TABSCHEMA NOT LIKE 'SYS%'
+                    ORDER BY TABSCHEMA, TABNAME
+                    """
+                )
+            tables = [
+                f"{str(row[0]).strip()}.{str(row[1]).strip()}"
+                for row in src_cur.fetchall()
+            ]
+        elif src_is_mysql:
+            tables = [
+                f"{s}.{t}"
+                for s, t in fetch_tables_generic(src_cur, src_db_type_l, src_schema)
+            ]
+        else:
+            src_cur.execute(
+                """
+                SELECT TABLE_SCHEMA, TABLE_NAME
+                FROM INFORMATION_SCHEMA.TABLES
+                WHERE TABLE_TYPE = 'BASE TABLE'
+                ORDER BY TABLE_SCHEMA, TABLE_NAME
+                """
+            )
+            tables = [
+                f"{str(row[0]).strip()}.{str(row[1]).strip()}"
+                for row in src_cur.fetchall()
+            ]
+        self._log(f"Found {len(tables)} table(s) in source database", logging.INFO, context)
+        return tables
+
+    def _toggle_row_by_row_options(self) -> None:
+        if self.row_by_row_var.get():
+            self.row_by_row_batch_row.pack(anchor=tk.W, pady=4)
+            self.use_exact_count_var.set(True)
+            self.sample_rows_var.set(False)
+        else:
+            self.row_by_row_batch_row.pack_forget()
+
+    def _dest_column_names(self, dest_cur, dest_db_type: str, schema: str, table: str) -> List[str]:
+        dest_db_type = (dest_db_type or "sqlserver").strip().lower()
+        if is_mysql_db_type(dest_db_type):
+            return fetch_mysql_column_names(dest_cur, schema, table)
+        if dest_db_type == "db2":
+            return fetch_db2_column_names(dest_cur, schema, table)
+        return fetch_sqlserver_column_names(dest_cur, schema, table)
+
+    def _dest_pk_columns(
+        self, dest_cur, dest_db_type: str, schema: str, table: str
+    ) -> List[str]:
+        dest_db_type = (dest_db_type or "sqlserver").strip().lower()
+        if is_mysql_db_type(dest_db_type):
+            return fetch_mysql_pk_columns(dest_cur, schema, table)
+        if dest_db_type == "db2":
+            return fetch_db2_pk_columns(dest_cur, schema, table)
+        return fetch_sqlserver_pk_columns(dest_cur, schema, table)
+
+    def _fetch_source_page(
+        self,
+        src_cur,
+        src_db_type: str,
+        schema: str,
+        name: str,
+        src_key_order: List[str],
+        *,
+        limit: int,
+        offset: int,
+    ) -> Tuple[List[str], List[tuple]]:
+        src_db_type = (src_db_type or "sqlserver").strip().lower()
+        if src_db_type == "db2":
+            src_table_ref = f'"{schema}"."{name}"'
+            src_ob = db2_order_by_clause(src_key_order)
+            sql = (
+                f"SELECT * FROM {src_table_ref}{src_ob} "
+                f"OFFSET {int(offset)} ROWS FETCH FIRST {int(limit)} ROWS ONLY"
+            )
+        elif is_mysql_db_type(src_db_type):
+            src_table_ref = mysql_table_ref(schema, name)
+            ob_cols = ", ".join(f"`{c}`" for c in src_key_order)
+            src_ob = f" ORDER BY {ob_cols}" if ob_cols else ""
+            sql = (
+                f"SELECT * FROM {src_table_ref}{src_ob} "
+                f"LIMIT {int(limit)} OFFSET {int(offset)}"
+            )
+        else:
+            src_table_ref = f"[{schema}].[{name}]"
+            src_ob = sqlserver_order_by_clause(src_key_order)
+            sql = (
+                f"SELECT * FROM {src_table_ref}{src_ob} "
+                f"OFFSET {int(offset)} ROWS FETCH NEXT {int(limit)} ROWS ONLY"
+            )
+        src_cur.execute(sql)
+        src_cols = [
+            str(d[0]) if d[0] is not None else "" for d in (src_cur.description or [])
+        ]
+        return src_cols, [tuple(r) for r in src_cur.fetchall()]
+
+    def _run_row_by_row_validation(
+        self,
+        src_conn,
+        dest_conn,
+        table_spec: str,
+        *,
+        src_db: str,
+        dest_db: str,
+        context: dict,
+        progress_scope: Optional[Tuple[int, int]] = None,
+    ) -> Optional[str]:
+        """Compare every source row to destination by key. Returns 'cancelled' if stopped early."""
+        src_db_type_l = (self.src_db_type_var.get() or "sqlserver").strip().lower()
+        dest_db_type_l = (self.dest_db_type_var.get() or "sqlserver").strip().lower()
+        src_is_db2 = src_db_type_l == "db2"
+        try:
+            batch = max(50, min(5000, int(self.row_by_row_batch_var.get())))
+        except (ValueError, TypeError):
+            batch = 500
+
+        schema, name, dest_schema, dest_name = self._resolve_src_dest_table(
+            table_spec,
+            src_is_db2=src_is_db2,
+            src_db_type=src_db_type_l,
+            default_src_schema=(self.src_schema_var.get() or "").strip(),
+        )
+        table = f"{schema}.{name}"
+        src_cur = src_conn.cursor()
+        dest_cur = dest_conn.cursor()
+
+        if src_is_db2:
+            src_cols_meta = fetch_db2_column_names(src_cur, schema, name)
+        elif is_mysql_db_type(src_db_type_l):
+            src_cols_meta = fetch_mysql_column_names(src_cur, schema, name)
+        else:
+            src_cols_meta = fetch_sqlserver_column_names(src_cur, schema, name)
+        dest_cols_meta = self._dest_column_names(
+            dest_cur, dest_db_type_l, dest_schema, dest_name
+        )
+        col_pairs = pair_columns_case_insensitive(src_cols_meta, dest_cols_meta)
+        if not col_pairs:
+            raise RuntimeError(f"No matching column names for {table}.")
+
+        if src_is_db2:
+            src_pk = fetch_db2_pk_columns(src_cur, schema, name)
+        elif is_mysql_db_type(src_db_type_l):
+            src_pk = fetch_mysql_pk_columns(src_cur, schema, name)
+        else:
+            src_pk = fetch_sqlserver_pk_columns(src_cur, schema, name)
+        if is_mysql_db_type(dest_db_type_l):
+            dest_pk = fetch_mysql_pk_columns(dest_cur, dest_schema, dest_name)
+        elif dest_db_type_l == "db2":
+            dest_pk = fetch_db2_pk_columns(dest_cur, dest_schema, dest_name)
+        else:
+            dest_pk = fetch_sqlserver_pk_columns(dest_cur, dest_schema, dest_name)
+
+        override = (self.compare_key_override_var.get() or "").strip() or None
+        key_pairs, key_source = resolve_compare_key_pairs(
+            col_pairs, dest_pk, src_pk, override
+        )
+        if not key_pairs:
+            raise RuntimeError("Could not resolve comparison key — set compare key columns.")
+
+        src_table_ref = (
+            mysql_table_ref(schema, name)
+            if is_mysql_db_type(src_db_type_l)
+            else f"[{schema}].[{name}]"
+        )
+        src_cur.execute(f"SELECT COUNT(*) FROM {src_table_ref}")
+        total_src = int(src_cur.fetchone()[0])
+        dest_table_ref = self._qual_table_ref(
+            dest_schema, dest_name, dest_db_type_l
+        )
+        total_dest = self._table_row_count(
+            dest_cur,
+            dest_schema,
+            dest_name,
+            dest_table_ref,
+            dest_db_type_l,
+            use_exact=True,
+        )
+        self._log(
+            f"Row-by-row: {table} — source {total_src:,} rows, destination {total_dest:,} rows, "
+            f"batch {batch}, key ({key_source})",
+            logging.INFO,
+            context,
+        )
+
+        src_key_order = [sc for sc, _ in key_pairs]
+        dest_key_cols = [dc for _, dc in key_pairs]
+        key_cols_label = ", ".join(dest_key_cols)
+
+        match_count = 0
+        mismatch_count = 0
+        missing_count = 0
+        compared = 0
+        first_issues: List[str] = []
+        discrepancy_details: List[tuple] = []
+        discrepancy_export_rows: List[dict] = []
+        dest_duplicate_keys = 0
+        key_warning_parts: List[str] = []
+        if not dest_pk and not src_pk:
+            key_warning_parts.append(
+                "No primary key on source or destination — comparison uses fallback key columns. "
+                "Set 'Compare sample rows by key' to your business unique key if needed."
+            )
+        elif not (key_source or "").startswith("PK"):
+            key_warning_parts.append(
+                f"Comparison key ({key_source}) may not be unique — verify keys match the right rows."
+            )
+
+        offset = 0
+
+        cancelled = False
+        while offset < total_src:
+            if self._validation_cancel.is_set():
+                cancelled = True
+                break
+            src_cols, src_rows = self._fetch_source_page(
+                src_cur,
+                src_db_type_l,
+                schema,
+                name,
+                src_key_order,
+                limit=batch,
+                offset=offset,
+            )
+            if not src_rows:
+                break
+
+            def to_dict(cols: List[str], row: tuple) -> dict:
+                return dict(zip(cols, row)) if cols else {}
+
+            src_list = [to_dict(src_cols, r) for r in src_rows]
+            col_pairs_aligned = align_pairs_to_cursor_columns(
+                col_pairs, src_cols, dest_cols_meta
+            )
+            key_pairs_aligned = align_pairs_to_cursor_columns(
+                key_pairs, src_cols, dest_cols_meta
+            )
+            if not key_pairs_aligned and col_pairs_aligned:
+                key_pairs_aligned = [col_pairs_aligned[0]]
+
+            key_tuples = [
+                normalize_compare_key_tuple(row_key_tuple(s, key_pairs_aligned, "src"))
+                for s in src_list
+            ]
+            if is_mysql_db_type(dest_db_type_l):
+                dest_cols, dest_rows = fetch_mysql_rows_matching_composite_keys(
+                    dest_cur,
+                    dest_schema,
+                    dest_name,
+                    dest_key_cols,
+                    key_tuples,
+                )
+            else:
+                dest_cols, dest_rows = fetch_sqlserver_rows_matching_composite_keys(
+                    dest_cur,
+                    dest_schema,
+                    dest_name,
+                    dest_key_cols,
+                    key_tuples,
+                )
+            dest_list = [to_dict(dest_cols, r) for r in dest_rows]
+            col_pairs_aligned = align_pairs_to_cursor_columns(
+                col_pairs, src_cols, dest_cols
+            )
+            key_pairs_aligned = align_pairs_to_cursor_columns(
+                key_pairs, src_cols, dest_cols
+            )
+
+            dest_by_key: dict = {}
+            for d in dest_list:
+                kt = normalize_compare_key_tuple(
+                    row_key_tuple(d, key_pairs_aligned, "dest")
+                )
+                if kt in dest_by_key:
+                    dest_duplicate_keys += 1
+                dest_by_key[kt] = d
+
+            for s in src_list:
+                kt = normalize_compare_key_tuple(
+                    row_key_tuple(s, key_pairs_aligned, "src")
+                )
+                key_str = format_key_for_display(kt)
+                d = dest_by_key.get(kt)
+                if d is None:
+                    missing_count += 1
+                    if len(first_issues) < 5:
+                        first_issues.append(f"missing key {key_str}")
+                    if len(discrepancy_details) < ROW_BY_ROW_MAX_DISCREPANCIES:
+                        discrepancy_details.append(
+                            self._discrepancy_display_tuple(
+                                key_str,
+                                "Missing on destination",
+                                s,
+                                None,
+                                col_pairs_aligned,
+                            )
+                        )
+                        export_row = {
+                            "Key": key_str,
+                            "Status": "Missing on destination",
+                            "Mismatch_Columns": "ALL",
+                        }
+                        for sc, dc in col_pairs_aligned:
+                            export_row["Source_" + str(dc)] = self._safe_display_value(
+                                s.get(sc), max_len=500
+                            )
+                            export_row["Dest_" + str(dc)] = ""
+                        discrepancy_export_rows.append(export_row)
+                    continue
+                diff_cols = self._diff_columns_for_rows(s, d, col_pairs_aligned)
+                if not diff_cols:
+                    match_count += 1
+                    continue
+                mismatch_count += 1
+                if len(first_issues) < 5:
+                    first_issues.append(
+                        f"key {key_str} cols: {', '.join(diff_cols[:5])}"
+                    )
+                if len(discrepancy_details) < ROW_BY_ROW_MAX_DISCREPANCIES:
+                    mismatch_col_set = set(diff_cols)
+                    discrepancy_details.append(
+                        self._discrepancy_display_tuple(
+                            key_str,
+                            "Value mismatch",
+                            s,
+                            d,
+                            col_pairs_aligned,
+                            mismatch_cols=mismatch_col_set,
+                        )
+                    )
+                    export_row = {
+                        "Key": key_str,
+                        "Status": "Value mismatch",
+                        "Mismatch_Columns": ",".join(diff_cols)[:500],
+                    }
+                    for sc, dc in col_pairs_aligned:
+                        export_row["Source_" + str(dc)] = self._safe_display_value(
+                            s.get(sc), max_len=500
+                        )
+                        export_row["Dest_" + str(dc)] = self._safe_display_value(
+                            d.get(dc), max_len=500
+                        )
+                    discrepancy_export_rows.append(export_row)
+
+            compared += len(src_list)
+            offset += len(src_rows)
+            pct = min(100, int(compared * 100 / total_src)) if total_src else 100
+            row_msg = f"Row-by-row {table}: {pct}% ({compared:,}/{total_src:,})"
+            if progress_scope:
+                ti, tt = progress_scope
+                self._update_progress(
+                    compared,
+                    total_src,
+                    f"Table {ti}/{tt} — {row_msg}",
+                    update_bar=False,
+                )
+            else:
+                self._update_progress(compared, total_src, row_msg)
+
+        if dest_duplicate_keys:
+            key_warning_parts.append(
+                f"Destination returned duplicate rows for the same key in {dest_duplicate_keys:,} "
+                "case(s) (last row wins) — check key uniqueness or widen compare key columns."
+            )
+        if total_dest != total_src and not cancelled:
+            key_warning_parts.append(
+                f"Row counts differ (source {total_src:,}, destination {total_dest:,})."
+            )
+        key_warning = "\n".join(key_warning_parts)
+
+        if cancelled:
+            status = "Cancelled"
+        elif (
+            mismatch_count == 0
+            and missing_count == 0
+            and match_count == total_src
+            and total_src == total_dest
+            and not dest_duplicate_keys
+        ):
+            status = "Match OK"
+        else:
+            status = "Mismatch"
+        diff = mismatch_count + missing_count
+        detail = (
+            f"Row-by-row: {match_count:,} match, {mismatch_count:,} value mismatch, "
+            f"{missing_count:,} missing on destination (of {total_src:,}). "
+            f"Key [{key_cols_label}] ({key_source})."
+        )
+        if discrepancy_details:
+            detail += f" Showing first {len(discrepancy_details)} issue(s) in detail panel."
+        if cancelled:
+            detail += f" Stopped early after {compared:,} rows compared."
+        if first_issues:
+            detail += " Examples: " + "; ".join(first_issues)
+        self._log(detail, logging.INFO if status == "Match OK" else logging.WARNING, context)
+
+        result = {
+            "type": "row_by_row",
+            "table": table,
+            "src_count": total_src,
+            "dest_count": total_dest,
+            "status": status,
+            "differences": [detail],
+            "match_count": match_count,
+            "mismatch_count": mismatch_count,
+            "missing_count": missing_count,
+            "key_source": key_source,
+            "key_columns": dest_key_cols,
+            "key_warning": key_warning or None,
+            "discrepancy_details": discrepancy_details,
+            "discrepancy_export": (
+                {
+                    "table": table,
+                    "key_col": key_cols_label,
+                    "key_source": key_source,
+                    "rows": discrepancy_export_rows,
+                    "key_duplicate_warning": key_warning or None,
+                }
+                if discrepancy_export_rows
+                else None
+            ),
+        }
+        self.validation_results[table] = result
+        db_name = f"{src_db} vs {dest_db}"
+
+        def add_result() -> None:
+            tree_tags: Tuple[str, ...] = (table,)
+            if status not in ("Match OK",):
+                tree_tags = (table, "validation_fail")
+            item = self.results_tree.insert(
+                "",
+                tk.END,
+                text=table,
+                values=(
+                    "Row-by-row",
+                    db_name,
+                    str(total_src),
+                    str(total_dest),
+                    status,
+                    f"{diff} issue(s)" if diff else "0",
+                ),
+                tags=tree_tags,
+            )
+            self.all_tree_items.append(item)
+
+        self.frame.after(0, add_result)
+        if progress_scope and not cancelled:
+            ti, tt = progress_scope
+            self._update_progress(
+                ti,
+                tt,
+                f"Finished table {ti}/{tt}: {table}",
+            )
+        return "cancelled" if cancelled else None
+
     def _infer_db_type_and_port(self, cfg: dict, server: str, role: str):
         """
         Infer db_type and port for bulk validation when Excel does not specify them.
@@ -635,7 +1277,8 @@ class DataValidationTab:
         role: 'src' or 'dest'
         """
         server_str = (server or "").strip().lower()
-        is_azure_sql = "database.windows.net" in server_str
+        is_azure_sql = "database.windows.net" in server_str and "mysql.database.azure.com" not in server_str
+        is_azure_mysql = "mysql.database.azure.com" in server_str
         db_key = "src_db_type" if role == "src" else "dest_db_type"
         port_key = "src_port" if role == "src" else "dest_port"
         ui_db = self.src_db_type_var.get() if role == "src" else self.dest_db_type_var.get()
@@ -643,6 +1286,8 @@ class DataValidationTab:
         db_type = (cfg.get(db_key) or ui_db or "sqlserver").strip().lower() if isinstance(cfg.get(db_key), str) else (ui_db or "sqlserver")
         if is_azure_sql and not (cfg.get(db_key) and str(cfg.get(db_key)).strip()):
             db_type = "sqlserver"
+        if is_azure_mysql and not (cfg.get(db_key) and str(cfg.get(db_key)).strip()):
+            db_type = "mysql"
         port_val = cfg.get(port_key)
         if port_val is not None and str(port_val).strip() != "":
             try:
@@ -668,8 +1313,8 @@ class DataValidationTab:
         if not self.dest_db_var.get():
             messagebox.showerror("Error", "Destination database is required!")
             return
-            
-        self.validate_btn.config(state=tk.DISABLED)
+        self._validation_cancel.clear()
+        self._set_validation_ui_busy(True)
         self.export_btn.config(state=tk.DISABLED)
         self.results_tree.delete(*self.results_tree.get_children())
         self.all_tree_items = []  # Clear filter items list
@@ -732,11 +1377,10 @@ class DataValidationTab:
                     timeout=30
                 )
                 self._log(f"[OK] Connected to destination: {dest_db}", logging.INFO, context)
-                
+
                 src_cur = src_conn.cursor()
                 dest_cur = dest_conn.cursor()
-                
-                # Get list of tables
+
                 table_name = self.table_name_var.get().strip()
                 src_db_type_l = (self.src_db_type_var.get() or "sqlserver").strip().lower()
                 src_is_db2 = src_db_type_l == "db2"
@@ -748,46 +1392,154 @@ class DataValidationTab:
                     src_schema = sch or None
                 else:
                     src_schema = None
-                
-                if table_name:
-                    self._log(f"Using specified table: {table_name}", logging.INFO, context)
-                    tables = [table_name]
-                else:
-                    self._update_status("Querying for table list...", "blue")
-                    self._log("Querying source database for table list...", logging.INFO, context)
-                    
-                    if src_is_db2:
-                        if src_schema:
-                            src_cur.execute("""
-                                SELECT TABSCHEMA, TABNAME
-                                FROM SYSCAT.TABLES
-                                WHERE TYPE = 'T' AND TABSCHEMA = ?
-                                ORDER BY TABSCHEMA, TABNAME
-                            """, (src_schema,))
-                        else:
-                            src_cur.execute("""
-                                SELECT TABSCHEMA, TABNAME
-                                FROM SYSCAT.TABLES
-                                WHERE TYPE = 'T' AND TABSCHEMA NOT LIKE 'SYS%'
-                                ORDER BY TABSCHEMA, TABNAME
-                            """)
-                    elif src_is_mysql:
-                        tables = [
-                            f"{s}.{t}"
-                            for s, t in fetch_tables_generic(src_cur, src_db_type_l, src_schema)
-                        ]
-                    else:
-                        # SQL Server uses INFORMATION_SCHEMA
-                        src_cur.execute("""
-                            SELECT TABLE_SCHEMA, TABLE_NAME
-                            FROM INFORMATION_SCHEMA.TABLES
-                            WHERE TABLE_TYPE = 'BASE TABLE'
-                            ORDER BY TABLE_SCHEMA, TABLE_NAME
-                        """)
-                    if not src_is_mysql:
-                        tables = [f"{str(row[0]).strip()}.{str(row[1]).strip()}" for row in src_cur.fetchall()]
-                    self._log(f"Found {len(tables)} table(s) in source database", logging.INFO, context)
-                
+
+                tables = self._get_source_table_list(
+                    src_cur,
+                    src_db_type_l=src_db_type_l,
+                    src_schema=src_schema,
+                    table_name=table_name,
+                    context=context,
+                )
+
+                if self.row_by_row_var.get():
+                    self._update_status(
+                        f"Row-by-row comparing {len(tables)} table(s)...",
+                        "green",
+                    )
+                    self._log(
+                        f"Row-by-row validation for {len(tables)} table(s)...",
+                        logging.INFO,
+                        context,
+                    )
+                    stopped_by_user = False
+                    scope = len(tables) > 1
+                    for idx, table_spec in enumerate(tables, 1):
+                        if self._validation_cancel.is_set():
+                            stopped_by_user = True
+                            break
+                        table_context = {**context, "table": table_spec}
+                        self._log(
+                            f"[{idx}/{len(tables)}] Row-by-row: {table_spec}",
+                            logging.INFO,
+                            table_context,
+                        )
+                        try:
+                            ps = (idx, len(tables)) if scope else None
+                            if (
+                                self._run_row_by_row_validation(
+                                    src_conn,
+                                    dest_conn,
+                                    table_spec,
+                                    src_db=src_db,
+                                    dest_db=dest_db,
+                                    context=table_context,
+                                    progress_scope=ps,
+                                )
+                                == "cancelled"
+                            ):
+                                stopped_by_user = True
+                                break
+                        except Exception as rbr_err:
+                            err_msg = str(rbr_err)
+                            self._log(
+                                f"  [X] Row-by-row failed for {table_spec}: {err_msg}",
+                                logging.ERROR,
+                                table_context,
+                            )
+                            err_key = f"error:{table_spec}"
+                            self.validation_results[err_key] = {
+                                "type": "error",
+                                "table": table_spec,
+                                "error": err_msg,
+                            }
+
+                            def add_rbr_error(
+                                tbl=table_spec,
+                                err=err_msg,
+                                ek=err_key,
+                                db_name=f"{src_db} vs {dest_db}",
+                            ):
+                                try:
+                                    item = self.results_tree.insert(
+                                        "",
+                                        tk.END,
+                                        text=str(tbl),
+                                        values=(
+                                            "Row-by-row",
+                                            db_name,
+                                            "Error",
+                                            "Error",
+                                            "Error",
+                                            err[:200],
+                                        ),
+                                        tags=(ek,),
+                                    )
+                                    self.all_tree_items.append(item)
+                                except Exception:
+                                    pass
+
+                            self.frame.after(0, add_rbr_error)
+
+                    try:
+                        src_conn.close()
+                    except Exception:
+                        pass
+                    try:
+                        dest_conn.close()
+                    except Exception:
+                        pass
+
+                    success_count = sum(
+                        1
+                        for r in self.validation_results.values()
+                        if r.get("status") == "Match OK"
+                    )
+                    total_count = len(self.validation_results) or len(tables)
+                    fail_count = total_count - success_count
+
+                    def on_row_by_row_done(stopped=stopped_by_user, n_tables=len(tables)):
+                        try:
+                            self.export_btn.config(state=tk.NORMAL)
+                            if stopped:
+                                self._update_progress(
+                                    0,
+                                    max(1, n_tables),
+                                    "Row-by-row validation cancelled",
+                                )
+                                self._update_status(
+                                    "Row-by-row validation cancelled",
+                                    "orange",
+                                )
+                                messagebox.showinfo(
+                                    "Cancelled",
+                                    "Row-by-row validation was cancelled.\n\n"
+                                    "Partial results are shown in the grid.",
+                                )
+                            else:
+                                self._update_progress(
+                                    n_tables,
+                                    max(1, n_tables),
+                                    "Row-by-row compare finished",
+                                )
+                                self._update_status(
+                                    "[OK] Row-by-row validation completed",
+                                    "darkgreen",
+                                )
+                                messagebox.showinfo(
+                                    "Success",
+                                    "Row-by-row validation completed.\n\n"
+                                    f"Tables processed: {len(self.validation_results)} "
+                                    f"({success_count} match, {fail_count} mismatch/error).",
+                                )
+                            self._update_stats(success_count, fail_count, total_count)
+                            if self.results_tree.get_children():
+                                self.results_tree.see(self.results_tree.get_children()[0])
+                        except Exception:
+                            pass
+
+                    self.frame.after(0, on_row_by_row_done)
+                    return
+
                 self._update_status(f"Validating {len(tables)} table(s)...", "green")
                 self._update_progress(0, len(tables), f"Starting validation of {len(tables)} tables...")
                 self._log(f"Starting validation of {len(tables)} table(s)...", logging.INFO, context)
@@ -855,7 +1607,16 @@ class DataValidationTab:
                 if src_counts_batch and dest_counts_batch:
                     self._log("Using fast path: row counts from batch (no per-table queries).", logging.INFO, context)
                 
+                validation_cancelled = False
                 for idx, table in enumerate(tables, 1):
+                    if self._validation_cancel.is_set():
+                        validation_cancelled = True
+                        self._log(
+                            "Validation cancelled by user.",
+                            logging.WARNING,
+                            context,
+                        )
+                        break
                     try:
                         schema, name, dest_schema, dest_name = self._resolve_src_dest_table(
                             table,
@@ -913,19 +1674,32 @@ class DataValidationTab:
                         else:
                             src_table_ref = f"[{schema}].[{name}]"
                         
-                        # Destination is always SQL Server (schema may differ when remap is enabled)
-                        dest_table_ref = f"[{dest_schema}].[{dest_name}]"
+                        dest_table_ref = self._qual_table_ref(
+                            dest_schema, dest_name, dest_db_type_l
+                        )
                         
                         if use_exact:
                             # EXACT MODE: Use direct COUNT(*) for both databases
                             self._log(f"  Executing COUNT(*) on source: {src_table_ref}", logging.DEBUG, table_context)
-                            src_cur.execute(f"SELECT COUNT(*) FROM {src_table_ref}")
-                            src_count = src_cur.fetchone()[0]
+                            src_count = self._table_row_count(
+                                src_cur,
+                                schema,
+                                name,
+                                src_table_ref,
+                                src_db_type_l,
+                                use_exact=True,
+                            )
                             self._log(f"  Source count: {src_count:,}", logging.INFO, table_context)
                             
                             self._log(f"  Executing COUNT(*) on destination: {dest_table_ref}", logging.DEBUG, table_context)
-                            dest_cur.execute(f"SELECT COUNT(*) FROM {dest_table_ref}")
-                            dest_count = dest_cur.fetchone()[0]
+                            dest_count = self._table_row_count(
+                                dest_cur,
+                                dest_schema,
+                                dest_name,
+                                dest_table_ref,
+                                dest_db_type_l,
+                                use_exact=True,
+                            )
                             self._log(f"  Destination count: {dest_count:,}", logging.INFO, table_context)
                             
                             # Compare counts
@@ -942,32 +1716,38 @@ class DataValidationTab:
                             if self.sample_rows_var.get() and src_count != dest_count:
                                 differences.append(f"Row count difference: {diff}")
                         elif src_is_mysql:
-                            self._log("  Fast check: information_schema.TABLE_ROWS (source)...", logging.DEBUG, table_context)
-                            src_cur.execute(
-                                """
-                                SELECT TABLE_ROWS FROM information_schema.TABLES
-                                WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s
-                                """,
-                                (schema, name),
+                            self._log(
+                                "  Fast check: information_schema.TABLE_ROWS (MySQL family)...",
+                                logging.DEBUG,
+                                table_context,
                             )
-                            row = src_cur.fetchone()
-                            src_count_fast = int(row[0]) if row and row[0] is not None else -1
-                            if src_count_fast < 0:
-                                src_cur.execute(f"SELECT COUNT(*) FROM {src_table_ref}")
-                                src_count = src_cur.fetchone()[0]
-                            else:
-                                src_count = src_count_fast
-                            dest_cur.execute("""
-                                SELECT SUM(p.rows)
-                                FROM sys.partitions p
-                                JOIN sys.tables t ON p.object_id = t.object_id
-                                JOIN sys.schemas s ON t.schema_id = s.schema_id
-                                WHERE s.name = ? AND t.name = ? AND p.index_id IN (0,1)
-                            """, (dest_schema, dest_name))
-                            dest_count = int(dest_cur.fetchone()[0] or 0)
+                            src_count = self._mysql_row_count(
+                                src_cur,
+                                schema,
+                                name,
+                                src_table_ref,
+                                use_exact=False,
+                            )
+                            dest_count = self._table_row_count(
+                                dest_cur,
+                                dest_schema,
+                                dest_name,
+                                dest_table_ref,
+                                dest_db_type_l,
+                                use_exact=False,
+                            )
+                            self._log(
+                                f"  Source fast count: {src_count:,} | Dest fast count: {dest_count:,}",
+                                logging.INFO,
+                                table_context,
+                            )
                             status = "Match OK" if src_count == dest_count else "Mismatch"
                             diff = abs(src_count - dest_count)
-                            differences = [f"Row count difference: {diff}"] if diff else []
+                            differences = (
+                                [f"Row count difference: {diff} (enable 'Use exact count' to verify)"]
+                                if diff
+                                else []
+                            )
                         elif src_is_db2:
                             # FAST MODE FOR DB2: Use SYSCAT.TABLES.CARD (cardinality metadata)
                             self._log(f"  Fast check: Querying SYSCAT.TABLES.CARD for row count (source)...", logging.DEBUG, table_context)
@@ -1119,7 +1899,11 @@ class DataValidationTab:
                         self.frame.after(0, add_error)
                 
                 # Identity reseed check (destination only, when enabled)
-                if self.check_identity_reseed_var.get() and dest_is_sql:
+                if (
+                    not validation_cancelled
+                    and self.check_identity_reseed_var.get()
+                    and dest_is_sql
+                ):
                     try:
                         self._run_identity_reseed_checks(dest_cur, dest_db, context)
                     except Exception as ident_err:
@@ -1131,24 +1915,59 @@ class DataValidationTab:
                 dest_conn.close()
                 self._log("[OK] Database connections closed", logging.DEBUG, context)
                 
-                self._log("\n[OK] Validation completed!", logging.INFO, context)
+                if validation_cancelled:
+                    self._log("\nValidation cancelled.", logging.WARNING, context)
+                else:
+                    self._log("\n[OK] Validation completed!", logging.INFO, context)
                 
                 # Count successes and failures for stats (include tables that errored and never made it to validation_results)
                 success_count = sum(1 for r in self.validation_results.values() if r.get("status") == "Match OK")
-                total_count = len(tables)
+                total_count = len(self.validation_results) or len(tables)
                 fail_count = total_count - success_count
+                processed = sum(
+                    1 for r in self.validation_results.values() if r.get("type") == "row_count"
+                )
                 
                 # Thread-safe UI updates
-                def on_success():
+                def on_success(cancelled=validation_cancelled, n_tables=len(tables)):
                     try:
                         self.export_btn.config(state=tk.NORMAL)
-                        self._update_progress(len(tables), len(tables), f"Completed: {len(tables)} tables validated")
-                        self._update_status(f"[OK] Validation completed! {len(tables)} tables validated", "darkgreen")
+                        if cancelled:
+                            self._update_progress(
+                                processed,
+                                max(1, n_tables),
+                                f"Cancelled after {processed} table(s)",
+                            )
+                            self._update_status(
+                                f"Validation cancelled ({processed} table(s) done)",
+                                "orange",
+                            )
+                            messagebox.showinfo(
+                                "Cancelled",
+                                f"Validation was cancelled.\n\n"
+                                f"Processed {processed} of {n_tables} table(s). "
+                                "Partial results are in the grid.",
+                            )
+                        else:
+                            self._update_progress(
+                                len(tables),
+                                len(tables),
+                                f"Completed: {len(tables)} tables validated",
+                            )
+                            self._update_status(
+                                f"[OK] Validation completed! {len(tables)} tables validated",
+                                "darkgreen",
+                            )
+                            messagebox.showinfo(
+                                "Success",
+                                f"Data validation completed!\n\n"
+                                f"Results: {total_count} tables ({success_count} match, "
+                                f"{fail_count} mismatch/error)",
+                            )
                         self._update_stats(success_count, fail_count, total_count)
                         # Ensure results tree is visible and scroll to top
                         if hasattr(self, 'results_tree') and self.results_tree.get_children():
                             self.results_tree.see(self.results_tree.get_children()[0])
-                        messagebox.showinfo("Success", f"Data validation completed!\n\nResults: {total_count} tables ({success_count} match, {fail_count} mismatch/error)")
                     except Exception:
                         pass
                 self.frame.after(0, on_success)
@@ -1175,8 +1994,7 @@ class DataValidationTab:
                         pass
                 self.frame.after(0, show_error)
             finally:
-                # Thread-safe button re-enable
-                self.frame.after(0, lambda: self.validate_btn.config(state=tk.NORMAL))
+                self._set_validation_ui_busy(False)
                 
         threading.Thread(target=run_validation, daemon=True).start()
     
@@ -1479,7 +2297,8 @@ After installation, restart this application.
             messagebox.showwarning("Warning", "No configurations loaded! Please upload an Excel file first.")
             return
             
-        self.bulk_validate_btn.config(state=tk.DISABLED)
+        self._validation_cancel.clear()
+        self._set_validation_ui_busy(True)
         self.results_tree.delete(*self.results_tree.get_children())
         self.all_tree_items = []  # Clear filter items list
         self.validation_log.delete("1.0", tk.END)
@@ -1498,7 +2317,16 @@ After installation, restart this application.
             
             self._log(f"Bulk validation thread started", logging.DEBUG, {"process": "BulkValidation"})
             
+            bulk_cancelled = False
             for idx, cfg in enumerate(self.excel_configs, 1):
+                if self._validation_cancel.is_set():
+                    bulk_cancelled = True
+                    self._log(
+                        "Bulk validation cancelled by user.",
+                        logging.WARNING,
+                        {"process": "BulkValidation"},
+                    )
+                    break
                 src_db = cfg.get('src_db') or "Source"
                 dest_db = cfg.get('dest_db') or "Destination"
                 context = {"config_idx": idx, "db": f"{src_db}->{dest_db}", "process": "BulkValidation"}
@@ -1667,6 +2495,14 @@ After installation, restart this application.
                     error_count = 0
                     
                     for table_idx, table in enumerate(tables, 1):
+                        if self._validation_cancel.is_set():
+                            bulk_cancelled = True
+                            self._log(
+                                "Bulk validation cancelled by user.",
+                                logging.WARNING,
+                                context,
+                            )
+                            break
                         try:
                             schema, name, dest_schema, dest_name = self._resolve_src_dest_table(
                                 table,
@@ -1704,43 +2540,49 @@ After installation, restart this application.
                             else:
                                 src_table_ref = f"[{schema}].[{name}]"
                             
-                            dest_table_ref = f"[{dest_schema}].[{dest_name}]"
+                            dest_db_type_bulk = (dest_db_type or "sqlserver").strip().lower()
+                            dest_table_ref = self._qual_table_ref(
+                                dest_schema, dest_name, dest_db_type_bulk
+                            )
                             
                             if use_exact:
                                 self._log(f"  Executing COUNT(*) on source: {src_table_ref}", logging.DEBUG, table_context)
-                                src_cur.execute(f"SELECT COUNT(*) FROM {src_table_ref}")
-                                src_count = src_cur.fetchone()[0]
+                                src_count = self._table_row_count(
+                                    src_cur,
+                                    schema,
+                                    name,
+                                    src_table_ref,
+                                    src_db_type,
+                                    use_exact=True,
+                                )
                                 self._log(f"  Source row count: {src_count:,}", logging.INFO, table_context)
                                 
                                 self._log(f"  Executing COUNT(*) on destination: {dest_table_ref}", logging.DEBUG, table_context)
-                                dest_cur.execute(f"SELECT COUNT(*) FROM {dest_table_ref}")
-                                dest_count = dest_cur.fetchone()[0]
+                                dest_count = self._table_row_count(
+                                    dest_cur,
+                                    dest_schema,
+                                    dest_name,
+                                    dest_table_ref,
+                                    dest_db_type_bulk,
+                                    use_exact=True,
+                                )
                                 self._log(f"  Destination row count: {dest_count:,}", logging.INFO, table_context)
                             elif src_is_mysql:
-                                src_cur.execute(
-                                    """
-                                    SELECT TABLE_ROWS FROM information_schema.TABLES
-                                    WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s
-                                    """,
-                                    (schema, name),
+                                src_count = self._mysql_row_count(
+                                    src_cur,
+                                    schema,
+                                    name,
+                                    src_table_ref,
+                                    use_exact=False,
                                 )
-                                row = src_cur.fetchone()
-                                src_count = (
-                                    int(row[0])
-                                    if row and row[0] is not None
-                                    else -1
+                                dest_count = self._table_row_count(
+                                    dest_cur,
+                                    dest_schema,
+                                    dest_name,
+                                    dest_table_ref,
+                                    dest_db_type_bulk,
+                                    use_exact=False,
                                 )
-                                if src_count < 0:
-                                    src_cur.execute(f"SELECT COUNT(*) FROM {src_table_ref}")
-                                    src_count = src_cur.fetchone()[0]
-                                dest_cur.execute("""
-                                    SELECT SUM(p.rows)
-                                    FROM sys.partitions p
-                                    JOIN sys.tables t ON p.object_id = t.object_id
-                                    JOIN sys.schemas s ON t.schema_id = s.schema_id
-                                    WHERE s.name = ? AND t.name = ? AND p.index_id IN (0,1)
-                                """, (dest_schema, dest_name))
-                                dest_count = int(dest_cur.fetchone()[0] or 0)
                                 self._log(
                                     f"  Fast counts: Source={src_count:,}, Dest={dest_count:,}",
                                     logging.INFO,
@@ -1864,6 +2706,9 @@ After installation, restart this application.
                     src_conn.close()
                     dest_conn.close()
                     self._log("[OK] Database connections closed", logging.DEBUG, context)
+
+                    if bulk_cancelled:
+                        break
                     
                     total_success += 1
                     self._log(f"[OK] Configuration #{idx} completed: {validated_count} tables validated, {error_count} errors", 
@@ -1894,23 +2739,64 @@ After installation, restart this application.
                         self.frame.after(0, _show_driver_error)
                     
             self._log(f"\n{'='*60}")
-            self._log(f"Bulk validation completed: {total_success} succeeded, {total_fail} failed")
+            if bulk_cancelled:
+                self._log(
+                    f"Bulk validation cancelled: {total_success} config(s) succeeded before stop",
+                    logging.WARNING,
+                )
+            else:
+                self._log(
+                    f"Bulk validation completed: {total_success} succeeded, {total_fail} failed"
+                )
             
             # Thread-safe final UI updates
-            def finalize(success=total_success, fail=total_fail, total=total_configs):
+            def finalize(
+                success=total_success,
+                fail=total_fail,
+                total=total_configs,
+                cancelled=bulk_cancelled,
+            ):
                 try:
                     self.export_btn.config(state=tk.NORMAL)
-                    self.bulk_validate_btn.config(state=tk.NORMAL)
-                    self._update_progress(total, total, f"Completed: {success} succeeded, {fail} failed")
-                    if fail == 0:
-                        self._update_status(f"[OK] All {success} configurations completed successfully!", "darkgreen")
+                    if cancelled:
+                        self._update_progress(
+                            success + fail,
+                            max(1, total),
+                            "Bulk validation cancelled",
+                        )
+                        self._update_status("Bulk validation cancelled", "orange")
+                        messagebox.showinfo(
+                            "Cancelled",
+                            "Bulk validation was cancelled.\n\n"
+                            f"Completed {success} configuration(s) before stop. "
+                            "Partial results are in the grid.",
+                        )
                     else:
-                        self._update_status(f"Completed: {success} succeeded, {fail} failed", "orange")
+                        self._update_progress(
+                            total,
+                            total,
+                            f"Completed: {success} succeeded, {fail} failed",
+                        )
+                        if fail == 0:
+                            self._update_status(
+                                f"[OK] All {success} configurations completed successfully!",
+                                "darkgreen",
+                            )
+                        else:
+                            self._update_status(
+                                f"Completed: {success} succeeded, {fail} failed",
+                                "orange",
+                            )
+                        messagebox.showinfo(
+                            "Bulk Validation Complete",
+                            f"Completed: {success} succeeded, {fail} failed",
+                        )
                     self._update_stats(success, fail, total)
-                    messagebox.showinfo("Bulk Validation Complete", f"Completed: {success} succeeded, {fail} failed")
                 except Exception:
                     pass
+
             self.frame.after(0, finalize)
+            self._set_validation_ui_busy(False)
             
         threading.Thread(target=run_bulk, daemon=True).start()
         
@@ -1964,6 +2850,365 @@ After installation, restart this application.
             except:
                 pass
 
+    def _validation_connection_info(self, result_key: str) -> dict:
+        key = (result_key or "").strip()
+        if key.startswith("error:"):
+            key = key.split(":", 1)[-1]
+        if "." in key:
+            src_db_key = key.split(".", 1)[0]
+            bulk = getattr(self, "_bulk_connection_map", None) or {}
+            if src_db_key in bulk:
+                return bulk[src_db_key]
+        return {
+            "src_server": self.src_server_var.get(),
+            "src_db": self.src_db_var.get(),
+            "src_auth": self.src_auth_var.get(),
+            "src_user": self.src_user_var.get(),
+            "src_password": self.src_password_var.get(),
+            "src_db_type": self.src_db_type_var.get(),
+            "src_port": self.src_port_var.get(),
+            "dest_server": self.dest_server_var.get(),
+            "dest_db": self.dest_db_var.get(),
+            "dest_auth": self.dest_auth_var.get(),
+            "dest_user": self.dest_user_var.get(),
+            "dest_password": self.dest_password_var.get(),
+            "dest_db_type": self.dest_db_type_var.get(),
+            "dest_port": self.dest_port_var.get(),
+        }
+
+    def _mysql_remigration_ready(self, info: dict) -> bool:
+        return is_mysql_db_type(info.get("src_db_type", "")) and is_mysql_db_type(
+            info.get("dest_db_type", "")
+        )
+
+    def _mysql_endpoint_from_validation_info(self, info: dict, *, role: str) -> MysqlEndpoint:
+        p = "src_" if role == "src" else "dest_"
+        host = (info.get(f"{p}server") or "").strip()
+        port_raw = info.get(f"{p}port") or default_port_for_db_type(info.get(f"{p}db_type", "mysql"))
+        try:
+            port = int(str(port_raw).strip())
+        except ValueError:
+            port = default_port_for_db_type(info.get(f"{p}db_type", "mysql"))
+        use_ssl = "mysql.database.azure.com" in host.lower()
+        return MysqlEndpoint(
+            host=host,
+            port=port,
+            user=(info.get(f"{p}user") or "").strip(),
+            password=info.get(f"{p}password") or "",
+            database=(info.get(f"{p}db") or "").strip(),
+            use_ssl=use_ssl,
+            auth=(info.get(f"{p}auth") or "sql").strip().lower(),
+        )
+
+    def _result_needs_remigration(self, result: dict) -> bool:
+        kind = result.get("type")
+        if kind == "row_count":
+            st = (result.get("status") or "").strip()
+            if st in ("Mismatch", "Error"):
+                return True
+            try:
+                return int(result.get("src_count") or 0) != int(result.get("dest_count") or 0)
+            except (TypeError, ValueError):
+                return st != "Match OK"
+        if kind == "row_by_row":
+            return (result.get("status") or "").strip() != "Match OK"
+        return False
+
+    def _add_remigrate_table_button(self, parent: ttk.Frame, result_key: str, result: dict) -> None:
+        if not self._result_needs_remigration(result):
+            return
+        info = self._validation_connection_info(result_key)
+        if not self._mysql_remigration_ready(info):
+            tk.Label(
+                parent,
+                text="Re-migrate: requires MySQL/MariaDB on source and destination.",
+                font=("Arial", 8),
+                fg="gray",
+                wraplength=480,
+            ).pack(anchor=tk.W, pady=(4, 0))
+            return
+        ttk.Button(
+            parent,
+            text="Re-migrate this table",
+            command=lambda rk=result_key, r=result: self._remigrate_table(rk, r),
+        ).pack(anchor=tk.W, pady=(4, 0))
+        tk.Label(
+            parent,
+            text="Or double-click the row in the grid. Replaces table data from source (mysqldump).",
+            font=("Arial", 8),
+            fg="gray",
+            wraplength=480,
+        ).pack(anchor=tk.W)
+
+    def _on_result_double_click(self, event=None):
+        if self._remigrate_busy:
+            return
+        sel = self.results_tree.selection()
+        if not sel:
+            return
+        tags = self.results_tree.item(sel[0], "tags")
+        if not tags:
+            return
+        result_key = tags[0]
+        result = self.validation_results.get(result_key)
+        if not result or not self._result_needs_remigration(result):
+            return
+        info = self._validation_connection_info(result_key)
+        if not self._mysql_remigration_ready(info):
+            return
+        self._remigrate_table(result_key, result)
+
+    def _remigrate_table(self, result_key: str, result: dict) -> None:
+        table_spec = (result.get("table") or "").strip()
+        if not table_spec:
+            return
+        info = self._validation_connection_info(result_key)
+        if not self._mysql_remigration_ready(info):
+            messagebox.showwarning(
+                "Re-migrate table",
+                "Table re-migrate is only supported for MySQL/MariaDB source and destination.",
+            )
+            return
+        src_db_type_l = (info.get("src_db_type") or "mysql").strip().lower()
+        try:
+            schema, name, dest_schema, dest_name = self._resolve_src_dest_table(
+                table_spec,
+                src_is_db2=False,
+                src_db_type=src_db_type_l,
+                default_src_schema=(self.src_schema_var.get() or "").strip(),
+            )
+        except ValueError as resolve_err:
+            messagebox.showerror("Re-migrate table", str(resolve_err))
+            return
+        src_qualified = f"{schema}.{name}"
+        dest_qualified = f"{dest_schema}.{dest_name}"
+        dep_text = ""
+        try:
+            source = self._mysql_endpoint_from_validation_info(info, role="src")
+            target = self._mysql_endpoint_from_validation_info(info, role="dest")
+            dep_text = format_mysql_table_dependencies_report(
+                analyze_mysql_table_dependencies(source, name, schema=schema),
+                analyze_mysql_table_dependencies(target, dest_name, schema=dest_schema),
+            )
+        except Exception as e:
+            dep_text = f"(Dependency analysis failed: {e})"
+        if not messagebox.askyesno(
+            "Re-migrate table",
+            f"Dump `{src_qualified}` from\n  {info.get('src_server')} / {info.get('src_db')}\n"
+            f"and load into `{dest_qualified}` on\n  {info.get('dest_server')} / {info.get('dest_db')}\n\n"
+            "This replaces data for that table on the target (DROP in dump).\n\n"
+            f"Foreign key dependencies:\n{dep_text}\n\n"
+            "Restore will temporarily disable FOREIGN_KEY_CHECKS on target. Continue?",
+        ):
+            return
+        work_dir = Path.home() / "AzureMigrationTool" / "validation_remigrate"
+        self._remigrate_busy = True
+        self._log(f"Re-migrating `{src_qualified}` -> `{dest_qualified}`…")
+        self._update_status(f"Re-migrating `{name}`…", "blue")
+        self._update_progress(0, 100, f"Re-migrate `{name}`: starting…")
+
+        def progress_cb(
+            phase: str, step_pct: float, current: int, goal: int, detail: str = ""
+        ) -> None:
+            def ui() -> None:
+                self._update_remigrate_progress(
+                    phase, step_pct, current, goal, detail, table_name=name
+                )
+
+            self.frame.after(0, ui)
+
+        remigrate_schema = schema
+        remigrate_dest_schema = dest_schema
+        remigrate_dest_name = dest_name
+
+        def work() -> None:
+            try:
+                source = self._mysql_endpoint_from_validation_info(info, role="src")
+                target = self._mysql_endpoint_from_validation_info(info, role="dest")
+
+                def log(msg: str) -> None:
+                    self._log(msg)
+
+                run_mysql_table_remigration(
+                    source,
+                    target,
+                    name,
+                    work_dir,
+                    log,
+                    source_schema=remigrate_schema,
+                    dest_schema=remigrate_dest_schema,
+                    dest_table=remigrate_dest_name,
+                    progress_callback=progress_cb,
+                )
+                self._refresh_validation_counts_after_remigrate(result_key, result, info)
+                self.frame.after(
+                    0,
+                    lambda: messagebox.showinfo(
+                        "Re-migrate table",
+                        f"Table `{dest_qualified}` re-migrated.\n"
+                        "Validation row was refreshed with exact COUNT(*) on the same "
+                        "source/dest tables validation uses.",
+                    ),
+                )
+                self.frame.after(0, lambda: self._update_status("Re-migrate complete.", "green"))
+            except Exception as e:
+                self.frame.after(
+                    0,
+                    lambda: messagebox.showerror("Re-migrate table", str(e)),
+                )
+                self.frame.after(0, lambda: self._update_status("Re-migrate failed.", "red"))
+            finally:
+                self._remigrate_busy = False
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _refresh_validation_counts_after_remigrate(
+        self, result_key: str, result: dict, info: dict
+    ) -> None:
+        """Exact COUNT(*) on source/dest after remigrate; update grid (fast stats lag on InnoDB)."""
+        table_spec = (result.get("table") or "").strip()
+        if not table_spec:
+            return
+        src_db_type_l = (info.get("src_db_type") or "mysql").strip().lower()
+        dest_db_type_l = (info.get("dest_db_type") or "mysql").strip().lower()
+        src_is_db2 = src_db_type_l == "db2"
+        try:
+            schema, name, dest_schema, dest_name = self._resolve_src_dest_table(
+                table_spec,
+                src_is_db2=src_is_db2,
+                src_db_type=src_db_type_l,
+                default_src_schema=(self.src_schema_var.get() or "").strip(),
+            )
+        except ValueError:
+            schema, name = "", table_spec
+            dest_schema, dest_name = schema, name
+        src_conn = None
+        dest_conn = None
+        try:
+            src_conn = connect_to_any_database(
+                server=info.get("src_server"),
+                database=info.get("src_db"),
+                auth=info.get("src_auth"),
+                user=info.get("src_user"),
+                password=info.get("src_password") or None,
+                db_type=src_db_type_l,
+                port=int(info.get("src_port") or default_port_for_db_type(src_db_type_l)),
+                timeout=60,
+            )
+            dest_conn = connect_to_any_database(
+                server=info.get("dest_server"),
+                database=info.get("dest_db"),
+                auth=info.get("dest_auth"),
+                user=info.get("dest_user"),
+                password=info.get("dest_password") or None,
+                db_type=dest_db_type_l,
+                port=int(info.get("dest_port") or default_port_for_db_type(dest_db_type_l)),
+                timeout=60,
+            )
+            src_ref = self._qual_table_ref(schema, name, src_db_type_l)
+            dest_ref = self._qual_table_ref(dest_schema, dest_name, dest_db_type_l)
+            src_cur = src_conn.cursor()
+            dest_cur = dest_conn.cursor()
+            try:
+                src_count = self._table_row_count(
+                    src_cur,
+                    schema,
+                    name,
+                    src_ref,
+                    src_db_type_l,
+                    use_exact=True,
+                )
+                dest_count = self._table_row_count(
+                    dest_cur,
+                    dest_schema,
+                    dest_name,
+                    dest_ref,
+                    dest_db_type_l,
+                    use_exact=True,
+                )
+            finally:
+                try:
+                    src_cur.close()
+                except Exception:
+                    pass
+                try:
+                    dest_cur.close()
+                except Exception:
+                    pass
+        finally:
+            for c in (src_conn, dest_conn):
+                if c is not None:
+                    try:
+                        c.close()
+                    except Exception:
+                        pass
+        status = "Match OK" if src_count == dest_count else "Mismatch"
+        diff = abs(src_count - dest_count)
+        updated = dict(result)
+        updated.update(
+            {
+                "src_count": src_count,
+                "dest_count": dest_count,
+                "status": status,
+                "differences": (
+                    [] if status == "Match OK" else [f"Row count difference: {diff}"]
+                ),
+            }
+        )
+        self.validation_results[result_key] = updated
+
+        def ui() -> None:
+            for item in self.results_tree.get_children():
+                if self.results_tree.item(item, "tags") == (result_key,):
+                    vals = list(self.results_tree.item(item, "values") or ())
+                    while len(vals) < 6:
+                        vals.append("")
+                    vals[2] = str(src_count)
+                    vals[3] = str(dest_count)
+                    vals[4] = status
+                    vals[5] = f"{diff} rows" if diff else "0 rows"
+                    self.results_tree.item(item, values=tuple(vals))
+                    break
+            self._log(
+                f"Re-migrate refresh — `{table_spec}`: source {src_count:,}, "
+                f"dest {dest_count:,} ({status})."
+            )
+            if getattr(self, "_selected_row_count_result_key", None) == result_key:
+                self._on_result_select()
+
+        self.frame.after(0, ui)
+
+    def _update_remigrate_progress(
+        self,
+        phase: str,
+        step_pct: float,
+        current: int,
+        goal: int,
+        detail: str,
+        *,
+        table_name: str = "",
+    ) -> None:
+        step_pct = max(0.0, min(100.0, float(step_pct)))
+        if phase == "backup":
+            overall = step_pct * 0.5
+            phase_label = "Step 1/2 — backup"
+        elif phase == "restore":
+            overall = 50.0 + step_pct * 0.5
+            phase_label = "Step 2/2 — restore"
+        elif phase == "done":
+            overall = 100.0
+            phase_label = "Complete"
+        else:
+            overall = min(5.0, step_pct)
+            phase_label = "Preparing"
+        tbl = table_name or "table"
+        msg = f"Re-migrate `{tbl}` — {phase_label}"
+        if goal > 0 and phase in ("backup", "restore"):
+            msg += f" ({current:,} / ~{goal:,} bytes)"
+        elif detail:
+            msg += f" — {detail}"
+        self._update_progress(int(overall), 100, msg)
+
     def _on_result_select(self, event=None):
         """Update detail panel when a result row is selected."""
         for w in self.detail_content_frame.winfo_children():
@@ -1972,6 +3217,7 @@ After installation, restart this application.
         self.detail_content_frame.pack(fill=tk.X, pady=(4, 0))
         self._selected_identity_result_key = None
         self._selected_row_count_result_key = None
+        self._selected_row_by_row_result_key = None
         sel = self.results_tree.selection()
         if not sel:
             self.detail_placeholder.pack(anchor=tk.W)
@@ -2035,12 +3281,81 @@ After installation, restart this application.
             self.detail_export_sample_btn = ttk.Button(btn_row, text=f"Export sample (top {n_sample}) to Excel", 
                                                       command=self._export_sample_to_excel, state=tk.DISABLED)
             self.detail_export_sample_btn.pack(side=tk.LEFT)
+            self._add_remigrate_table_button(self.detail_content_frame, result_key, result)
             self.detail_sample_result_label = tk.Label(self.detail_content_frame, text="", font=("Arial", 9), fg="darkgreen", wraplength=500)
             self.detail_sample_result_label.pack(anchor=tk.W)
             self.detail_sample_data_frame = ttk.Frame(self.detail_content_frame)  # for rendered sample row table
             self.detail_sample_data_frame.pack(fill=tk.X, pady=(4, 0))
             # Auto-load sample when row is selected (so user sees sample without hunting for a button)
             self.frame.after(200, self._load_sample_comparison)
+        elif kind == "row_by_row":
+            self.detail_placeholder.pack(anchor=tk.W)
+            self.detail_placeholder.config(text=f"Row-by-row: {result.get('table', result_key)}")
+            st = str(result.get("status", "—"))
+            st_fg = "darkgreen" if st == "Match OK" else ("#b91c1c" if st == "Mismatch" else "orange")
+            for label, value in [
+                ("Source rows", str(result.get("src_count", "—"))),
+                ("Destination rows", str(result.get("dest_count", "—"))),
+                ("Matching rows", str(result.get("match_count", "—"))),
+                ("Value mismatches", str(result.get("mismatch_count", "—"))),
+                ("Missing on destination", str(result.get("missing_count", "—"))),
+            ]:
+                row = ttk.Frame(self.detail_content_frame)
+                row.pack(anchor=tk.W)
+                ttk.Label(row, text=f"{label}: ", font=("Arial", 9, "bold")).pack(side=tk.LEFT)
+                ttk.Label(row, text=value).pack(side=tk.LEFT)
+            row = ttk.Frame(self.detail_content_frame)
+            row.pack(anchor=tk.W)
+            ttk.Label(row, text="Status: ", font=("Arial", 9, "bold")).pack(side=tk.LEFT)
+            tk.Label(row, text=st, font=("Arial", 9, "bold"), fg=st_fg).pack(side=tk.LEFT)
+            key_cols = result.get("key_columns") or []
+            key_src = result.get("key_source") or ""
+            if key_cols:
+                tk.Label(
+                    self.detail_content_frame,
+                    text=f"Compare key (destination columns): {', '.join(str(c) for c in key_cols)} — {key_src}",
+                    font=("Arial", 8),
+                    fg="gray",
+                    wraplength=520,
+                ).pack(anchor=tk.W, pady=(4, 0))
+            diffs = result.get("differences") or []
+            if diffs:
+                tk.Label(
+                    self.detail_content_frame,
+                    text="; ".join(diffs),
+                    font=("Arial", 9),
+                    wraplength=520,
+                ).pack(anchor=tk.W, pady=(4, 0))
+            self._selected_row_by_row_result_key = result_key
+            self._last_row_by_row_export_data = result.get("discrepancy_export")
+            btn_row = ttk.Frame(self.detail_content_frame)
+            btn_row.pack(anchor=tk.W, pady=4)
+            exp_state = (
+                tk.NORMAL
+                if result.get("discrepancy_export")
+                else tk.DISABLED
+            )
+            self.detail_export_rbr_btn = ttk.Button(
+                btn_row,
+                text=f"Export discrepancies (up to {ROW_BY_ROW_MAX_DISCREPANCIES}) to Excel",
+                command=self._export_row_by_row_discrepancies,
+                state=exp_state,
+            )
+            self.detail_export_rbr_btn.pack(side=tk.LEFT)
+            self._add_remigrate_table_button(self.detail_content_frame, result_key, result)
+            self.detail_rbr_data_frame = ttk.Frame(self.detail_content_frame)
+            self.detail_rbr_data_frame.pack(fill=tk.X, pady=(6, 0))
+            n_issues = len(result.get("discrepancy_details") or [])
+            heading = (
+                f"Data discrepancies ({n_issues} shown, max {ROW_BY_ROW_MAX_DISCREPANCIES}). "
+                "Red = column value differs or row missing on destination."
+            )
+            self._render_discrepancy_panels(
+                self.detail_rbr_data_frame,
+                result.get("discrepancy_details") or [],
+                heading=heading,
+                banner=result.get("key_warning") or "",
+            )
         elif kind == "identity_reseed":
             self.detail_placeholder.pack(anchor=tk.W)
             self.detail_placeholder.config(text=f"Identity check: {result.get('table', result_key)}")
@@ -2080,6 +3395,139 @@ After installation, restart this application.
         if len(s) > max_len:
             return s[:max_len] + "..."
         return s
+
+    def _cells_differ(self, sv, dv) -> bool:
+        if sv is None and dv is None:
+            return False
+        if sv == dv:
+            return False
+        try:
+            if type(sv) is not type(dv):
+                if str(sv) == str(dv):
+                    return False
+        except Exception:
+            pass
+        return True
+
+    def _diff_columns_for_rows(
+        self,
+        s_row: dict,
+        d_row: dict,
+        col_pairs_aligned: List[Tuple[str, str]],
+    ) -> List[str]:
+        out: List[str] = []
+        for sc, dc in col_pairs_aligned:
+            if self._cells_differ(s_row.get(sc), d_row.get(dc)):
+                out.append(str(dc))
+        return out
+
+    def _discrepancy_display_tuple(
+        self,
+        key_val: str,
+        reason: str,
+        s_row: dict,
+        d_row: Optional[dict],
+        col_pairs_aligned: List[Tuple[str, str]],
+        *,
+        mismatch_cols: Optional[set] = None,
+    ) -> Tuple[str, str, dict, dict, List[str], set]:
+        display_cols = [dc for sc, dc in col_pairs_aligned]
+        src_by_dest = {dc: sc for sc, dc in col_pairs_aligned}
+        if mismatch_cols is None:
+            if d_row is None:
+                mismatch_cols = set(display_cols)
+            else:
+                mismatch_cols = set(
+                    self._diff_columns_for_rows(s_row, d_row, col_pairs_aligned)
+                )
+        src_d = {
+            str(dc): self._safe_display_value(s_row.get(src_by_dest[dc]), max_len=200)
+            for dc in display_cols
+        }
+        if d_row is None:
+            dest_d = {str(dc): "—" for dc in display_cols}
+        else:
+            dest_d = {
+                str(dc): self._safe_display_value(d_row.get(dc), max_len=200)
+                for dc in display_cols
+            }
+        return (key_val, reason, src_d, dest_d, display_cols, mismatch_cols)
+
+    def _render_discrepancy_panels(
+        self,
+        parent: ttk.Frame,
+        details: list,
+        *,
+        heading: str,
+        banner: str = "",
+        max_issue_blocks: int = ROW_BY_ROW_MAX_DISCREPANCIES,
+        max_cols_per_row: int = 25,
+    ) -> None:
+        for w in parent.winfo_children():
+            w.destroy()
+        if banner:
+            tk.Label(
+                parent,
+                text=banner,
+                fg="#b45309",
+                font=("Arial", 9),
+                wraplength=520,
+                justify=tk.LEFT,
+            ).pack(anchor=tk.W, pady=(0, 8))
+        if not details:
+            tk.Label(parent, text="No row-level discrepancy detail.", fg="gray").pack(
+                anchor=tk.W
+            )
+            return
+        tk.Label(parent, text=heading, font=("Arial", 9, "bold")).pack(anchor=tk.W)
+        for idx, detail_row in enumerate(details[:max_issue_blocks], 1):
+            if len(detail_row) == 6:
+                key_val, reason, src_d, dest_d, cols, mismatch_cols = detail_row
+            else:
+                key_val, reason, src_d, dest_d, cols = detail_row[:5]
+                mismatch_cols = set()
+            sub = ttk.LabelFrame(
+                parent,
+                text=f"Issue {idx}: key={key_val} — {reason}",
+                padding=4,
+            )
+            sub.pack(fill=tk.X, pady=(4, 0))
+            h_f = ttk.Frame(sub)
+            h_f.pack(fill=tk.X)
+            ttk.Label(h_f, text="Column", width=18).pack(side=tk.LEFT, padx=1)
+            ttk.Label(h_f, text="Source", width=22).pack(side=tk.LEFT, padx=1)
+            ttk.Label(h_f, text="Destination", width=22).pack(side=tk.LEFT, padx=1)
+            for col in cols[:max_cols_per_row]:
+                row_f = ttk.Frame(sub)
+                row_f.pack(fill=tk.X)
+                is_mismatch = col in mismatch_cols
+                bg = "#ffcccc" if is_mismatch else None
+                tk.Label(
+                    row_f,
+                    text=str(col)[:30],
+                    width=18,
+                    anchor=tk.W,
+                    bg=bg,
+                    font=("Arial", 8),
+                ).pack(side=tk.LEFT, padx=1)
+                tk.Label(
+                    row_f,
+                    text=src_d.get(col, "—"),
+                    width=22,
+                    anchor=tk.W,
+                    wraplength=200,
+                    bg=bg,
+                    font=("Arial", 8),
+                ).pack(side=tk.LEFT, padx=1)
+                tk.Label(
+                    row_f,
+                    text=dest_d.get(col, "—"),
+                    width=22,
+                    anchor=tk.W,
+                    wraplength=200,
+                    bg=bg,
+                    font=("Arial", 8),
+                ).pack(side=tk.LEFT, padx=1)
 
     def _suggest_compare_key(self):
         """
@@ -2199,13 +3647,18 @@ After installation, restart this application.
                     src_cols_meta = fetch_mysql_column_names(src_cur, schema, name)
                 else:
                     src_cols_meta = fetch_sqlserver_column_names(src_cur, schema, name)
-                dest_cols_meta = fetch_sqlserver_column_names(
-                    dest_cur, dest_schema, dest_name
+                dest_db_type_val = (
+                    self.dest_db_type_var.get() or "sqlserver"
+                ).strip().lower()
+                dest_cols_meta = self._dest_column_names(
+                    dest_cur, dest_db_type_val, dest_schema, dest_name
                 )
                 col_pairs = pair_columns_case_insensitive(
                     src_cols_meta, dest_cols_meta
                 )
-                dest_pk = fetch_sqlserver_pk_columns(dest_cur, dest_schema, dest_name)
+                dest_pk = self._dest_pk_columns(
+                    dest_cur, dest_db_type_val, dest_schema, dest_name
+                )
                 if src_is_db2:
                     src_pk = fetch_db2_pk_columns(src_cur, schema, name)
                 elif is_mysql_db_type(src_db_type_val):
@@ -2240,10 +3693,21 @@ After installation, restart this application.
                         src_sql = (
                             f"SELECT TOP ({n_sample}) * FROM [{schema}].[{name}]"
                         )
-                    dest_sql = (
-                        f"SELECT TOP ({n_sample}) * FROM "
-                        f"[{dest_schema}].[{dest_name}]"
-                    )
+                    if is_mysql_db_type(dest_db_type_val):
+                        dest_sql = (
+                            f"SELECT * FROM {mysql_table_ref(dest_schema, dest_name)} "
+                            f"LIMIT {int(n_sample)}"
+                        )
+                    elif dest_db_type_val == "db2":
+                        dest_sql = (
+                            f'SELECT * FROM "{dest_schema}"."{dest_name}" '
+                            f"FETCH FIRST {n_sample} ROWS ONLY"
+                        )
+                    else:
+                        dest_sql = (
+                            f"SELECT TOP ({n_sample}) * FROM "
+                            f"[{dest_schema}].[{dest_name}]"
+                        )
                     src_cur.execute(src_sql)
                     dest_cur.execute(dest_sql)
                     src_cols = [
@@ -2447,12 +3911,22 @@ After installation, restart this application.
                     src_cols_meta = fetch_mysql_column_names(src_cur, schema, name)
                 else:
                     src_cols_meta = fetch_sqlserver_column_names(src_cur, schema, name)
-                dest_cols_meta = fetch_sqlserver_column_names(
-                    dest_cur, dest_schema, dest_name
+                if conn_info:
+                    dest_db_type_l_meta = (
+                        conn_info.get("dest_db_type") or "sqlserver"
+                    ).strip().lower()
+                else:
+                    dest_db_type_l_meta = (
+                        self.dest_db_type_var.get() or "sqlserver"
+                    ).strip().lower()
+                dest_cols_meta = self._dest_column_names(
+                    dest_cur, dest_db_type_l_meta, dest_schema, dest_name
                 )
                 col_pairs = pair_columns_case_insensitive(src_cols_meta, dest_cols_meta)
 
-                dest_pk = fetch_sqlserver_pk_columns(dest_cur, dest_schema, dest_name)
+                dest_pk = self._dest_pk_columns(
+                    dest_cur, dest_db_type_l_meta, dest_schema, dest_name
+                )
                 if src_is_db2:
                     src_pk = fetch_db2_pk_columns(src_cur, schema, name)
                 elif is_mysql_db_type(src_db_type_val):
@@ -2510,6 +3984,7 @@ After installation, restart this application.
                             self.dest_db_type_var.get() or "sqlserver"
                         ).strip().lower()
                     dest_is_db2 = dest_db_type_l == "db2"
+                    dest_is_mysql = is_mysql_db_type(dest_db_type_l)
                     dest_used_key_lookup = False
 
                     src_cur.execute(src_sql)
@@ -2553,6 +4028,20 @@ After installation, restart this application.
                         dest_list = [
                             to_dict(dest_cols, r) for r in dest_rows
                         ]
+                    elif dest_is_mysql:
+                        dref = mysql_table_ref(dest_schema, dest_name)
+                        ob_cols = ", ".join(f"`{c}`" for c in dest_key_order)
+                        dest_ob = f" ORDER BY {ob_cols}" if ob_cols else ""
+                        dest_sql = (
+                            f"SELECT * FROM {dref}{dest_ob} LIMIT {int(n_rows)}"
+                        )
+                        dest_cur.execute(dest_sql)
+                        dest_cols = [
+                            str(d[0]) if d[0] is not None else ""
+                            for d in (dest_cur.description or [])
+                        ]
+                        dest_rows = [tuple(r) for r in dest_cur.fetchall()]
+                        dest_list = [to_dict(dest_cols, r) for r in dest_rows]
                     elif src_list:
                         dest_used_key_lookup = True
                         dest_key_cols = [dc for _, dc in key_pairs_aligned]
@@ -2562,15 +4051,26 @@ After installation, restart this application.
                             )
                             for s in src_list
                         ]
-                        dest_cols, dest_rows = (
-                            fetch_sqlserver_rows_matching_composite_keys(
-                                dest_cur,
-                                dest_schema,
-                                dest_name,
-                                dest_key_cols,
-                                key_tuples,
+                        if dest_is_mysql:
+                            dest_cols, dest_rows = (
+                                fetch_mysql_rows_matching_composite_keys(
+                                    dest_cur,
+                                    dest_schema,
+                                    dest_name,
+                                    dest_key_cols,
+                                    key_tuples,
+                                )
                             )
-                        )
+                        else:
+                            dest_cols, dest_rows = (
+                                fetch_sqlserver_rows_matching_composite_keys(
+                                    dest_cur,
+                                    dest_schema,
+                                    dest_name,
+                                    dest_key_cols,
+                                    key_tuples,
+                                )
+                            )
                         dest_list = [
                             to_dict(dest_cols, r) for r in dest_rows
                         ]
@@ -2811,42 +4311,13 @@ After installation, restart this application.
                 frame = getattr(self, "detail_sample_data_frame", None)
                 if not frame or not frame.winfo_exists() or getattr(self, "_selected_row_count_result_key", None) != key:
                     return
-                for w in frame.winfo_children():
-                    w.destroy()
-                if dup_banner:
-                    tk.Label(
-                        frame,
-                        text=dup_banner,
-                        fg="#b45309",
-                        font=("Arial", 9),
-                        wraplength=520,
-                        justify=tk.LEFT,
-                    ).pack(anchor=tk.W, pady=(0, 8))
-                if not details:
-                    return
-                tk.Label(frame, text="Sample row data (first 5 mismatches, values truncated). Red = differing value.", font=("Arial", 9, "bold")).pack(anchor=tk.W)
-                for idx, detail_row in enumerate(details, 1):
-                    if len(detail_row) == 6:
-                        key_val, reason, src_d, dest_d, cols, mismatch_cols = detail_row
-                    else:
-                        key_val, reason, src_d, dest_d, cols = detail_row[:5]
-                        mismatch_cols = set()
-                    sub = ttk.LabelFrame(frame, text=f"Mismatch {idx}: key={key_val} — {reason}", padding=4)
-                    sub.pack(fill=tk.X, pady=(4, 0))
-                    # Header row
-                    h_f = ttk.Frame(sub)
-                    h_f.pack(fill=tk.X)
-                    ttk.Label(h_f, text="Column", width=18).pack(side=tk.LEFT, padx=1)
-                    ttk.Label(h_f, text="Source", width=22).pack(side=tk.LEFT, padx=1)
-                    ttk.Label(h_f, text="Destination", width=22).pack(side=tk.LEFT, padx=1)
-                    for col in cols[:20]:
-                        row_f = ttk.Frame(sub)
-                        row_f.pack(fill=tk.X)
-                        is_mismatch = col in mismatch_cols
-                        bg_red = "#ffcccc" if is_mismatch else None
-                        tk.Label(row_f, text=str(col)[:30], width=18, anchor=tk.W, bg=bg_red, font=("Arial", 8)).pack(side=tk.LEFT, padx=1)
-                        tk.Label(row_f, text=src_d.get(col, "—"), width=22, anchor=tk.W, wraplength=200, bg=bg_red, font=("Arial", 8)).pack(side=tk.LEFT, padx=1)
-                        tk.Label(row_f, text=dest_d.get(col, "—"), width=22, anchor=tk.W, wraplength=200, bg=bg_red, font=("Arial", 8)).pack(side=tk.LEFT, padx=1)
+                self._render_discrepancy_panels(
+                    frame,
+                    details,
+                    heading="Sample row data (first 5 mismatches, values truncated). Red = differing value.",
+                    banner=dup_banner,
+                    max_issue_blocks=5,
+                )
             self.frame.after(
                 0,
                 lambda m=msg, d=mismatch_display, ed=export_data, b=key_dup_banner: update_ui(
@@ -2887,6 +4358,55 @@ After installation, restart this application.
             sheet_name = f"Sample_{len(rows)}"[:31]  # Excel sheet name max 31 chars
             df.to_excel(filename, index=False, sheet_name=sheet_name)
             messagebox.showinfo("Success", f"Sample ({len(rows)} rows) exported to:\n{filename}")
+        except Exception as e:
+            messagebox.showerror("Export failed", str(e))
+
+    def _export_row_by_row_discrepancies(self):
+        """Export stored row-by-row discrepancies (up to 100) for the selected table."""
+        key = getattr(self, "_selected_row_by_row_result_key", None)
+        if not key:
+            messagebox.showwarning(
+                "Export",
+                "Select a row-by-row result row first.",
+            )
+            return
+        data = getattr(self, "_last_row_by_row_export_data", None)
+        if not data or not data.get("rows"):
+            messagebox.showwarning(
+                "Export",
+                "No discrepancies recorded for this table (it may have matched).",
+            )
+            return
+        result = self.validation_results.get(key)
+        current_table = (result.get("table") or key) if result else key
+        if data.get("table") != current_table:
+            messagebox.showwarning("Export", "Discrepancy data is for another table.")
+            return
+        filename = filedialog.asksaveasfilename(
+            defaultextension=".xlsx",
+            filetypes=[("Excel files", "*.xlsx"), ("All files", "*.*")],
+            initialfile=f"RowByRow_{data.get('table', 'table').replace('.', '_')}.xlsx",
+        )
+        if not filename:
+            return
+        try:
+            import pandas as pd
+
+            rows = data["rows"]
+            df = pd.DataFrame(rows)
+            sheet_name = "Discrepancies"[:31]
+            with pd.ExcelWriter(filename, engine="openpyxl") as writer:
+                df.to_excel(writer, index=False, sheet_name=sheet_name)
+                warn = data.get("key_duplicate_warning")
+                if warn:
+                    meta = pd.DataFrame(
+                        [{"Note": warn, "Key columns": data.get("key_col", "")}]
+                    )
+                    meta.to_excel(writer, index=False, sheet_name="Key_info"[:31])
+            messagebox.showinfo(
+                "Success",
+                f"Exported {len(rows)} discrepancy row(s) to:\n{filename}",
+            )
         except Exception as e:
             messagebox.showerror("Export failed", str(e))
 

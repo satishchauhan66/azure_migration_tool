@@ -82,6 +82,65 @@ def fetch_mysql_pk_columns(cursor, schema: str, table: str) -> List[str]:
     return [str(row[0]) for row in cursor.fetchall()]
 
 
+def _mysql_quote_ident(name: str) -> str:
+    return "`" + str(name).replace("`", "``") + "`"
+
+
+def mysql_where_key_matches_tuple(
+    dest_key_cols: List[str], key_tuple: tuple
+) -> Tuple[str, List[Any]]:
+    parts: List[str] = []
+    params: List[Any] = []
+    for i, col in enumerate(dest_key_cols):
+        bcol = _mysql_quote_ident(col)
+        val = key_tuple[i] if i < len(key_tuple) else None
+        if val is None:
+            parts.append(f"{bcol} IS NULL")
+        else:
+            parts.append(f"{bcol} = %s")
+            params.append(val)
+    return "(" + " AND ".join(parts) + ")", params
+
+
+def fetch_mysql_rows_matching_composite_keys(
+    cursor,
+    dest_schema: str,
+    dest_table: str,
+    dest_key_cols: List[str],
+    key_tuples: Sequence[tuple],
+    batch_size: int = 40,
+) -> Tuple[List[str], List[tuple]]:
+    """Load MySQL/MariaDB rows whose composite key is in key_tuples."""
+    if not dest_key_cols:
+        return [], []
+    tref = f"{_mysql_quote_ident(dest_schema)}.{_mysql_quote_ident(dest_table)}"
+    unique_keys = list(dict.fromkeys(key_tuples))
+    if not unique_keys:
+        cursor.execute(f"SELECT * FROM {tref} LIMIT 0")
+        desc = cursor.description or []
+        return [str(d[0]) if d[0] is not None else "" for d in desc], []
+
+    all_rows: List[tuple] = []
+    col_names: Optional[List[str]] = None
+    for start in range(0, len(unique_keys), batch_size):
+        batch = unique_keys[start : start + batch_size]
+        or_parts: List[str] = []
+        params: List[Any] = []
+        for kt in batch:
+            frag, p = mysql_where_key_matches_tuple(dest_key_cols, kt)
+            or_parts.append(frag)
+            params.extend(p)
+        sql = f"SELECT * FROM {tref} WHERE " + " OR ".join(or_parts)
+        cursor.execute(sql, tuple(params))
+        if col_names is None:
+            col_names = [
+                str(d[0]) if d[0] is not None else ""
+                for d in (cursor.description or [])
+            ]
+        all_rows.extend(cursor.fetchall())
+    return col_names or [], all_rows
+
+
 def fetch_db2_column_names(cursor, schema: str, table: str) -> List[str]:
     cursor.execute(
         """

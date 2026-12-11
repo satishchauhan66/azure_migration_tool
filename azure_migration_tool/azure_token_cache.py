@@ -26,6 +26,8 @@ except ImportError:
 
 # Azure AD configuration for SQL Database
 SQL_DATABASE_SCOPE = "https://database.windows.net/.default"
+# Azure Database for MySQL flexible server (Microsoft Entra)
+MYSQL_DATABASE_SCOPE = "https://ossrdbms-aad.database.windows.net/.default"
 
 # Well-known Microsoft public client ID for Azure services (works across all tenants)
 # This is the client ID used by Azure CLI and other Microsoft tools
@@ -164,26 +166,15 @@ def _get_broker_credential(username: Optional[str], tenant_id: Optional[str]) ->
     return credential
 
 
-def get_sql_token_via_broker(
+def get_aad_token_via_broker(
+    scope: str,
     username: Optional[str] = None,
     tenant_id: Optional[str] = None,
     log: Optional[Callable[[str], None]] = None,
 ) -> Optional[str]:
-    """
-    Acquire a SQL access token via the Windows WAM broker — the same sign-in SSMS uses.
-
-    The broker presents a *registered/compliant device* to Microsoft Entra (unlike a plain
-    browser flow, which shows the device as "Unregistered"), so Conditional Access policies
-    that require a managed device are satisfied. We also use the SQL tooling app id so the
-    application identity matches SSMS. Returns None (silently) if the broker isn't available;
-    callers should then fall back to the ODBC driver's ActiveDirectoryInteractive.
-
-    The credential is reused and its cache persisted, so the user is prompted once rather
-    than once per connection. The lock also stops concurrent threads from each raising their
-    own sign-in window.
-    """
+    """Acquire an access token via the Windows WAM broker for the given resource scope."""
     log = log or (lambda _m: None)
-    key = (username or None, tenant_id or None)
+    key = (scope, username or None, tenant_id or None)
     now = time.time()
 
     with _broker_lock:
@@ -198,18 +189,28 @@ def get_sql_token_via_broker(
             log(f"(broker sign-in unavailable: {e})")
             return None
         try:
-            token = credential.get_token(SQL_DATABASE_SCOPE)
+            token = credential.get_token(scope)
         except Exception as e:
-            # Drop the credential so the next attempt rebuilds it with a current window handle.
-            _broker_credentials.pop(key, None)
-            # Fail quietly so callers fall back to the ODBC driver's ActiveDirectoryInteractive
-            # (which also uses the SQL tooling app id) rather than the blocked Azure CLI app.
+            _broker_credentials.pop((username or None, tenant_id or None), None)
             log(f"(broker sign-in unavailable: {e})")
             return None
         if token and token.token:
             _broker_token_cache[key] = (float(token.expires_on), token.token)
             return token.token
     return None
+
+
+def get_sql_token_via_broker(
+    username: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    log: Optional[Callable[[str], None]] = None,
+) -> Optional[str]:
+    """
+    Acquire a SQL access token via the Windows WAM broker — the same sign-in SSMS uses.
+    """
+    return get_aad_token_via_broker(
+        SQL_DATABASE_SCOPE, username=username, tenant_id=tenant_id, log=log
+    )
 
 
 class AzureTokenCache:
@@ -569,6 +570,7 @@ class AzureTokenCache:
         username: str,
         tenant_id: Optional[str] = None,
         log: Optional[Callable[[str], None]] = None,
+        scope: str = SQL_DATABASE_SCOPE,
     ) -> Optional[str]:
         """
         Sign in with the OAuth device code flow (no local browser popup required).
@@ -593,7 +595,9 @@ class AzureTokenCache:
                 if username and a.get("username", "").lower() == username.lower():
                     match = a
                     break
-            result = self.app.acquire_token_silent(scopes=[SQL_DATABASE_SCOPE], account=match or accounts[0])
+            result = self.app.acquire_token_silent(
+                scopes=[scope], account=match or accounts[0]
+            )
             if result and "access_token" in result:
                 if not result.get("expires_on"):
                     result["expires_on"] = time.time() + result.get("expires_in", 3600)
@@ -602,7 +606,7 @@ class AzureTokenCache:
                 self._save_cache()
                 return result["access_token"]
 
-        flow = self.app.initiate_device_flow(scopes=[SQL_DATABASE_SCOPE])
+        flow = self.app.initiate_device_flow(scopes=[scope])
         if "user_code" not in flow:
             raise RuntimeError(
                 "Could not start device code sign-in: "
@@ -779,9 +783,10 @@ def get_token_device_code(
     tenant_id: Optional[str] = None,
     cache_file: Optional[str] = None,
     log: Optional[Callable[[str], None]] = None,
+    scope: str = SQL_DATABASE_SCOPE,
 ) -> Optional[str]:
     """
-    Get a SQL access token using the device code flow (shared cache), showing the code via ``log``.
+    Get an access token using the device code flow (shared cache), showing the code via ``log``.
     Returns the access token, or None on failure.
     """
     global _token_cache
@@ -793,11 +798,51 @@ def get_token_device_code(
             return None
 
     try:
-        return _token_cache.acquire_token_device_code(username, tenant_id, log=log)
+        return _token_cache.acquire_token_device_code(
+            username, tenant_id, log=log, scope=scope
+        )
     except Exception as e:
         if log:
             log(f"[X] Device code sign-in error: {e}")
         return None
+
+
+def get_mysql_aad_access_token(
+    auth: str,
+    user: str = "",
+    *,
+    log: Optional[Callable[[str], None]] = None,
+) -> str:
+    """Obtain a Microsoft Entra access token for Azure Database for MySQL (token = password, SSL required)."""
+    auth_l = (auth or "").strip().lower()
+    if auth_l in ("sql", "windows"):
+        raise ValueError("SQL or Windows auth does not use an Entra token.")
+    log = log or (lambda _m: None)
+    token: Optional[str] = None
+    if auth_l == "azure_cli":
+        token = get_token_via_azure_cli(MYSQL_DATABASE_SCOPE)
+        if not token:
+            token = get_aad_token_via_broker(MYSQL_DATABASE_SCOPE, None, None, log)
+    elif auth_l == "entra_mfa":
+        token = get_token_via_azure_cli(MYSQL_DATABASE_SCOPE)
+        if not token:
+            token = get_aad_token_via_broker(MYSQL_DATABASE_SCOPE, None, None, log)
+        if not token and user and ("@" in user or "\\" in user):
+            token = get_aad_token_via_broker(MYSQL_DATABASE_SCOPE, user or None, None, log)
+    elif auth_l == "device_code":
+        token = get_token_device_code(user or "", log=log, scope=MYSQL_DATABASE_SCOPE)
+    else:
+        raise ValueError(
+            f"Unsupported auth '{auth}' for Azure MySQL. Use Microsoft Entra (MFA), "
+            "Azure CLI, or device code."
+        )
+    if not token:
+        raise RuntimeError(
+            "Could not obtain a Microsoft Entra token for Azure Database for MySQL. "
+            "Ensure you are an Entra admin/user on the server, then sign in with MFA, "
+            "run 'az login', or use device code. SQL password auth uses 'SQL login' instead."
+        )
+    return token
 
 
 def clear_token_cache():

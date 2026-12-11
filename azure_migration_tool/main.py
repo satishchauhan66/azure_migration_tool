@@ -92,7 +92,21 @@ def main():
     # Create root window first (hidden initially for setup)
     root = tk.Tk()
     root.withdraw()  # Hide until setup is complete
-    
+
+    try:
+        from gui.utils.messagebox_front import install_dialog_frontmost
+
+        install_dialog_frontmost(root)
+    except ImportError:
+        try:
+            from azure_migration_tool.gui.utils.messagebox_front import (
+                install_dialog_frontmost,
+            )
+
+            install_dialog_frontmost(root)
+        except ImportError:
+            pass
+
     # Run auto-setup on first launch or if dependencies are missing
     try:
         from setup.auto_setup import DependencyChecker

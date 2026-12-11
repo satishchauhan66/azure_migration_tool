@@ -19,6 +19,11 @@ try:
 except ImportError:
     from azure_migration_tool.gui.dialogs.blob_settings_dialog import blob_settings_summary
 
+try:
+    from gui.utils.canvas_mousewheel import bind_canvas_vertical_scroll
+except ImportError:
+    from azure_migration_tool.gui.utils.canvas_mousewheel import bind_canvas_vertical_scroll
+
 
 def open_organization_setup_wizard(main_window: Any, *, parent: tk.Misc | None = None) -> None:
     root = parent or main_window.root
@@ -28,6 +33,7 @@ def open_organization_setup_wizard(main_window: Any, *, parent: tk.Misc | None =
     dlg.grab_set()
     dlg.resizable(True, True)
     dlg.minsize(560, 400)
+    dlg.geometry("640x560")
 
     try:
         from gui.utils.org_settings import load_org_settings
@@ -44,8 +50,29 @@ def open_organization_setup_wizard(main_window: Any, *, parent: tk.Misc | None =
     tk.Label(header, textvariable=title_var, font=("Arial", 12, "bold")).pack(anchor=tk.W)
     tk.Label(header, textvariable=step_var, fg="gray").pack(anchor=tk.W, pady=(4, 0))
 
-    body = ttk.Frame(dlg, padding=14)
-    body.pack(fill=tk.BOTH, expand=True)
+    # Footer packed first (BOTTOM) so Back/Next stay visible while body scrolls.
+    foot = ttk.Frame(dlg, padding=(14, 0, 14, 14))
+    foot.pack(side=tk.BOTTOM, fill=tk.X)
+
+    shell = ttk.Frame(dlg)
+    shell.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+    canvas = tk.Canvas(shell, highlightthickness=0)
+    vsb = ttk.Scrollbar(shell, orient=tk.VERTICAL, command=canvas.yview)
+    canvas.configure(yscrollcommand=vsb.set)
+    vsb.pack(side=tk.RIGHT, fill=tk.Y)
+    canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+    body = ttk.Frame(canvas, padding=14)
+    win_id = canvas.create_window((0, 0), window=body, anchor="nw")
+
+    def _on_body_configure(_event: tk.Event) -> None:
+        canvas.configure(scrollregion=canvas.bbox("all"))
+
+    def _on_canvas_configure(event: tk.Event) -> None:
+        canvas.itemconfig(win_id, width=event.width)
+
+    body.bind("<Configure>", _on_body_configure)
+    canvas.bind("<Configure>", _on_canvas_configure)
+    bind_canvas_vertical_scroll(canvas, body)
 
     pages: List[ttk.Frame] = []
     for _ in range(5):
@@ -555,9 +582,9 @@ def open_organization_setup_wizard(main_window: Any, *, parent: tk.Misc | None =
             next_btn.config(text="Save & Next →")
         else:
             next_btn.config(text="Finish")
+        canvas.yview_moveto(0)
+        dlg.after_idle(lambda: canvas.configure(scrollregion=canvas.bbox("all")))
 
-    foot = ttk.Frame(dlg, padding=(14, 0, 14, 14))
-    foot.pack(fill=tk.X)
     back_btn = ttk.Button(foot, text="← Back", width=10)
     back_btn.pack(side=tk.LEFT)
     next_btn = ttk.Button(foot, text="Save & Next →", width=14)

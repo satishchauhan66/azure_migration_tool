@@ -46,6 +46,19 @@ class MainWindow:
     
     def __init__(self, root):
         self.root = root
+        try:
+            from gui.utils.messagebox_front import install_dialog_frontmost
+
+            install_dialog_frontmost(root)
+        except ImportError:
+            try:
+                from azure_migration_tool.gui.utils.messagebox_front import (
+                    install_dialog_frontmost,
+                )
+
+                install_dialog_frontmost(root)
+            except ImportError:
+                pass
         self.root.title("Azure Migration Tool")
         self.root.geometry("1200x800")
         self.root.minsize(1000, 600)
@@ -64,6 +77,9 @@ class MainWindow:
         self.shared_src_auth = tk.StringVar(value="entra_mfa")
         self.shared_src_user = tk.StringVar()
         self.shared_src_password = tk.StringVar()
+        self.shared_src_db_type = tk.StringVar(value="sqlserver")
+        self.shared_src_port = tk.StringVar(value="1433")
+        self.shared_src_schema = tk.StringVar(value="")
         
         # Destination connection
         self.shared_dest_server = tk.StringVar()
@@ -71,6 +87,9 @@ class MainWindow:
         self.shared_dest_auth = tk.StringVar(value="entra_mfa")
         self.shared_dest_user = tk.StringVar()
         self.shared_dest_password = tk.StringVar()
+        self.shared_dest_db_type = tk.StringVar(value="sqlserver")
+        self.shared_dest_port = tk.StringVar(value="1433")
+        self.shared_dest_schema = tk.StringVar(value="")
 
         # Azure Blob (.bak <-> Blob) — same vars on every tab that needs them
         try:
@@ -173,7 +192,26 @@ class MainWindow:
             schema_tab = self._tab_instances.get(3)
             if schema_tab and hasattr(schema_tab, "sync_connections_to_validation"):
                 schema_tab.sync_connections_to_validation()
+        # Data Validation (5) and Schema Validation (4) share db_type/port/schema via main_window vars
+        if idx in (4, 5):
+            self._refresh_validation_connection_widgets(idx)
     
+    def _refresh_validation_connection_widgets(self, idx: int) -> None:
+        """Reload ConnectionWidget db_type/port/schema UI after tab switch (shared StringVars)."""
+        tab = self._tab_instances.get(idx)
+        if tab is None:
+            return
+        for attr in ("src_connection_widget", "dest_connection_widget"):
+            widget = getattr(tab, attr, None)
+            if widget is None:
+                continue
+            refresh = getattr(widget, "refresh_from_shared_vars", None)
+            if callable(refresh):
+                try:
+                    refresh()
+                except Exception:
+                    pass
+
     def _ensure_tab_created(self, idx):
         """Create the tab at index idx if not yet created; put real content inside placeholder (no forget/insert)."""
         if self._tab_created.get(idx, False):

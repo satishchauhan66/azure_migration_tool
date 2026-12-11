@@ -227,10 +227,16 @@ def connect_to_any_database(
     db_type_l = (db_type or "sqlserver").strip().lower()
     if db_type_l in ("mysql", "mariadb"):
         try:
-            from gui.utils.mysql_connection import connect_to_mysql_mariadb
+            from gui.utils.mysql_connection import connect_to_mysql_mariadb, MYSQL_ENTRA_AUTHS
         except ImportError:
-            from azure_migration_tool.gui.utils.mysql_connection import connect_to_mysql_mariadb
+            from azure_migration_tool.gui.utils.mysql_connection import (
+                connect_to_mysql_mariadb,
+                MYSQL_ENTRA_AUTHS,
+            )
 
+        auth_l = (auth or "sql").strip().lower()
+        host_l = (server or "").strip().lower()
+        use_ssl = auth_l in MYSQL_ENTRA_AUTHS or "mysql.database.azure.com" in host_l
         return connect_to_mysql_mariadb(
             host=server,
             port=int(port) if port else 3306,
@@ -239,6 +245,7 @@ def connect_to_any_database(
             password=password,
             auth=auth,
             timeout=timeout,
+            use_ssl=use_ssl,
             logger_obj=logger,
         )
 

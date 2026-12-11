@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import threading
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
 from typing import Any, Callable, Dict, List, Optional, Union
@@ -244,6 +245,7 @@ def open_prerequisites_row_dialog(
         dest_password,
         label_text="",
         row_start=0,
+        server_only=multi_add,
     )
     dest_mi_var = tk.BooleanVar(value=bool(initial.get("dest_managed_instance")))
     ttk.Checkbutton(
@@ -251,14 +253,23 @@ def open_prerequisites_row_dialog(
         text="Destination is Azure SQL Managed Instance (blob restore)",
         variable=dest_mi_var,
     ).grid(row=dest_widget.grid_last_row + 1, column=0, columnspan=2, sticky=tk.W, pady=(6, 0))
-    tk.Label(
-        dest_frame,
-        text="Target database name is optional — server reachability is checked on master; "
-        "existing DB is a warning only.",
-        fg="gray",
-        wraplength=560,
-        justify=tk.LEFT,
-    ).grid(row=dest_widget.grid_last_row + 2, column=0, columnspan=2, sticky=tk.W, pady=(4, 0))
+    if not multi_add:
+        tk.Label(
+            dest_frame,
+            text="Target database name is optional — server reachability is checked on master; "
+            "existing DB is a warning only.",
+            fg="gray",
+            wraplength=560,
+            justify=tk.LEFT,
+        ).grid(row=dest_widget.grid_last_row + 2, column=0, columnspan=2, sticky=tk.W, pady=(4, 0))
+    else:
+        tk.Label(
+            dest_frame,
+            text="Destination database names come from the mapping grid above (per source database).",
+            fg="gray",
+            wraplength=560,
+            justify=tk.LEFT,
+        ).grid(row=dest_widget.grid_last_row + 2, column=0, columnspan=2, sticky=tk.W, pady=(4, 0))
 
     opt_frame = ttk.LabelFrame(
         body,
@@ -411,6 +422,39 @@ def open_prerequisites_row_dialog(
     ttk.Entry(row_b, textvariable=blob_cont_var, width=28).grid(row=0, column=3, sticky=tk.EW, padx=4)
     row_b.columnconfigure(3, weight=1)
 
+    def _browse_azure() -> None:
+        try:
+            from gui.widgets.azure_blob_browser import AzureBlobBrowser, azure_browse_dependency_error
+        except ImportError:
+            from azure_migration_tool.gui.widgets.azure_blob_browser import (
+                AzureBlobBrowser,
+                azure_browse_dependency_error,
+            )
+        dep_err = azure_browse_dependency_error()
+        if dep_err:
+            messagebox.showerror("Browse Azure", dep_err, parent=dlg)
+            return
+
+        def on_apply(*, mode: str, connection_string: str, container: str, account_url: str) -> None:
+            blob_preset_var.set(blob_preset_display(CUSTOM_BLOB_PRESET_ID))
+            blob_auth_var.set(mode)
+            blob_cont_var.set(container)
+            if mode == "managed_identity":
+                blob_url_var.set(account_url)
+            else:
+                blob_conn_var.set(connection_string)
+                blob_url_var.set(account_url)
+
+        AzureBlobBrowser(
+            dlg,
+            on_apply=on_apply,
+            default_mode=blob_auth_var.get() or "connection_string",
+        )
+
+    ttk.Button(row_b, text="Browse Azure…", command=_browse_azure).grid(
+        row=0, column=4, sticky=tk.E, padx=(8, 0)
+    )
+
     ttk.Label(blob_frame, text="Connection string:").pack(anchor=tk.W, pady=(6, 0))
     ttk.Entry(blob_frame, textvariable=blob_conn_var, show="*").pack(fill=tk.X)
     ttk.Label(blob_frame, text="Account URL (MI):").pack(anchor=tk.W, pady=(6, 0))
@@ -548,10 +592,119 @@ def open_prerequisites_row_dialog(
             return None
         return data
 
+    _BLOB_PROBE_TIMEOUT_SEC = 45.0
+
+    def _blob_auth_is_managed_identity() -> bool:
+        mode = (blob_auth_var.get() or "").strip().lower()
+        return mode in ("mi", "managed_identity", "managed identity")
+
+    def _blob_row_for_probe() -> Dict[str, str]:
+        return {
+            "blob_auth_mode": blob_auth_var.get().strip(),
+            "blob_connection_string": blob_conn_var.get().strip(),
+            "blob_account_url": blob_url_var.get().strip(),
+            "blob_container": blob_cont_var.get().strip(),
+        }
+
+    def _probe_blob_container(row: Dict[str, str]) -> tuple[bool, str]:
+        try:
+            from src.migration.prerequisites_check import test_blob_container_quick
+        except ImportError:
+            from azure_migration_tool.src.migration.prerequisites_check import test_blob_container_quick
+
+        def work() -> tuple[bool, str]:
+            return test_blob_container_quick(row, lambda _m: None)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(work)
+            try:
+                return fut.result(timeout=_BLOB_PROBE_TIMEOUT_SEC)
+            except FuturesTimeoutError:
+                return False, f"Blob check timed out after {_BLOB_PROBE_TIMEOUT_SEC:.0f}s."
+
+    def _verify_managed_identity_blob_access() -> bool:
+        if not _blob_auth_is_managed_identity():
+            return True
+        row = _blob_row_for_probe()
+        if not (row.get("blob_container") or "").strip():
+            messagebox.showwarning(
+                "Blob storage",
+                "Blob container is required when using managed identity.",
+                parent=dlg,
+            )
+            return False
+        if not (row.get("blob_account_url") or "").strip():
+            messagebox.showwarning(
+                "Blob storage",
+                "Storage account URL is required when using managed identity.",
+                parent=dlg,
+            )
+            return False
+
+        ok, msg = _probe_blob_container(row)
+        if ok:
+            return True
+
+        try:
+            from gui.utils.azure_arm_auth import azure_cli_logged_in, sign_in_azure
+        except ImportError:
+            from azure_migration_tool.gui.utils.azure_arm_auth import (
+                azure_cli_logged_in,
+                sign_in_azure,
+            )
+
+        intro = (
+            "Managed identity blob access from this PC uses your Azure CLI session (az login).\n\n"
+        )
+        if not azure_cli_logged_in():
+            intro = "Azure CLI is not signed in.\n\n" + intro
+        intro += f"Blob check failed:\n{msg[:280]}"
+
+        if not messagebox.askyesno(
+            "Azure sign-in",
+            intro + "\n\nSign in with Azure CLI now and retry the blob check?",
+            parent=dlg,
+        ):
+            messagebox.showerror(
+                "Blob storage",
+                f"Cannot reach blob container:\n{msg[:400]}",
+                parent=dlg,
+            )
+            return False
+
+        dlg.config(cursor="wait")
+        dlg.update_idletasks()
+        try:
+            signed_in = sign_in_azure(force=True)
+        finally:
+            dlg.config(cursor="")
+
+        if not signed_in:
+            messagebox.showerror(
+                "Azure sign-in",
+                "Azure CLI sign-in did not complete. Run 'az login' in a terminal and try again.",
+                parent=dlg,
+            )
+            return False
+
+        ok, msg = _probe_blob_container(row)
+        if ok:
+            messagebox.showinfo("Blob storage", "Blob container connection succeeded.", parent=dlg)
+            return True
+
+        messagebox.showerror(
+            "Blob storage",
+            f"Still cannot reach blob storage after sign-in:\n{msg[:400]}",
+            parent=dlg,
+        )
+        return False
+
     def _ok() -> None:
         if multi_add:
             base = _collect_shared()
             if not base:
+                return
+            if not _verify_managed_identity_blob_access():
                 return
             pairs = (db_mapping.get_checked_pairs() if db_mapping else [])
             if not pairs:
@@ -573,9 +726,12 @@ def open_prerequisites_row_dialog(
             dlg.destroy()
             return
         data = _collect()
-        if data:
-            out["value"] = data
-            dlg.destroy()
+        if not data:
+            return
+        if not _verify_managed_identity_blob_access():
+            return
+        out["value"] = data
+        dlg.destroy()
 
     def _cancel() -> None:
         dlg.destroy()

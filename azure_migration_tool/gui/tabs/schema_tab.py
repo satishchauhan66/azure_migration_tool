@@ -1108,38 +1108,25 @@ class SchemaTab:
             self._sync_widget_extras_to_validation(self.restore_connection_widget, role="dest")
 
     def _sync_widget_extras_to_validation(self, widget, role):
-        """Copy db_type/port/schema from a ConnectionWidget to Schema Validation tab if loaded."""
-        # Schema Validation is notebook index 4 (see main_window tab_specs). Prefer type match
-        # so a tab reorder cannot sync into the wrong tab and crash restore.
-        val_tab = self.main_window._tab_instances.get(4)
-        if val_tab is None or not hasattr(val_tab, "dest_db_type_var"):
-            val_tab = next(
-                (
-                    t
-                    for t in self.main_window._tab_instances.values()
-                    if hasattr(t, "dest_db_type_var") and hasattr(t, "src_db_type_var")
-                ),
-                None,
-            )
-        if not val_tab:
-            return
+        """Copy db_type/port/schema to shared vars (Schema + Data Validation tabs)."""
+        mw = self.main_window
         db_type_var = getattr(widget, "db_type_var", None)
         port_var = getattr(widget, "port_var", None)
         schema_var = getattr(widget, "schema_var", None)
         if role == "src":
-            if db_type_var and hasattr(val_tab, "src_db_type_var"):
-                val_tab.src_db_type_var.set(db_type_var.get())
-            if port_var and hasattr(val_tab, "src_port_var"):
-                val_tab.src_port_var.set(port_var.get())
-            if schema_var and hasattr(val_tab, "src_schema_var"):
-                val_tab.src_schema_var.set(schema_var.get())
+            if db_type_var:
+                mw.shared_src_db_type.set(db_type_var.get())
+            if port_var:
+                mw.shared_src_port.set(port_var.get())
+            if schema_var:
+                mw.shared_src_schema.set(schema_var.get())
         else:
-            if db_type_var and hasattr(val_tab, "dest_db_type_var"):
-                val_tab.dest_db_type_var.set(db_type_var.get())
-            if port_var and hasattr(val_tab, "dest_port_var"):
-                val_tab.dest_port_var.set(port_var.get())
-            if schema_var and hasattr(val_tab, "dest_schema_var"):
-                val_tab.dest_schema_var.set(schema_var.get())
+            if db_type_var:
+                mw.shared_dest_db_type.set(db_type_var.get())
+            if port_var:
+                mw.shared_dest_port.set(port_var.get())
+            if schema_var:
+                mw.shared_dest_schema.set(schema_var.get())
             
     def _start_backup(self):
         """Start schema backup in a separate thread (SQL Server or DB2 based on source type)."""

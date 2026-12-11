@@ -1,6 +1,6 @@
 # Author: Satish Chauhan
 
-"""MySQL / MariaDB logical migration (mydumper + myloader) — minimal UI."""
+"""MySQL / MariaDB logical migration — simple end-user UI."""
 
 from __future__ import annotations
 
@@ -18,12 +18,9 @@ try:
     from src.migration.mydumper_migration import (
         MydumperOptions,
         MysqlEndpoint,
-        default_dump_dir,
+        estimate_mysql_database_bytes,
         preflight,
         run_full_migration,
-        run_mydumper,
-        run_myloader,
-        test_mysql_endpoint,
     )
     from src.utils.mydumper_tools import (
         install_instructions,
@@ -36,12 +33,9 @@ except ImportError:
     from azure_migration_tool.src.migration.mydumper_migration import (
         MydumperOptions,
         MysqlEndpoint,
-        default_dump_dir,
+        estimate_mysql_database_bytes,
         preflight,
         run_full_migration,
-        run_mydumper,
-        run_myloader,
-        test_mysql_endpoint,
     )
     from azure_migration_tool.src.utils.mydumper_tools import (
         install_instructions,
@@ -50,6 +44,16 @@ except ImportError:
         prepare_mydumper_env,
         run_download_scripts,
     )
+
+
+def _fmt_bytes(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024**2:
+        return f"{n / 1024:.1f} KB"
+    if n < 1024**3:
+        return f"{n / 1024**2:.1f} MB"
+    return f"{n / 1024**3:.2f} GB"
 
 
 class MydumperTab:
@@ -61,11 +65,13 @@ class MydumperTab:
         self.project_path: Optional[Path] = None
         self._busy = False
         self._cancel = threading.Event()
+        self._est_bytes = 0
         self._default_work_dir = Path.home() / "AzureMigrationTool" / "mydumper_work"
         self.work_dir_var = tk.StringVar(value=str(self._default_work_dir))
         self.dump_dir_var = tk.StringVar()
         self._create_widgets()
         self._refresh_tool_status()
+        self.frame.after(200, self._apply_saved_mysql_profiles)
 
     def set_project_path(self, project_path: Optional[str]) -> None:
         self.project_path = Path(project_path) if project_path else None
@@ -90,31 +96,38 @@ class MydumperTab:
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
         bind_canvas_vertical_scroll(canvas, scrollable)
 
-        tk.Label(scrollable, text="MySQL logical migration", font=("Arial", 14, "bold")).pack(
-            pady=(10, 2)
-        )
         tk.Label(
             scrollable,
-            text="Copy a database from MariaDB or MySQL into Azure Database for MySQL.",
+            text="Copy database to Azure MySQL",
+            font=("Segoe UI", 15, "bold"),
+        ).pack(pady=(12, 2), padx=10, anchor=tk.W)
+        tk.Label(
+            scrollable,
+            text="Backs up your on-prem MariaDB/MySQL database, then loads it into Azure.",
             fg="gray",
-        ).pack(pady=(0, 8))
+            font=("Segoe UI", 10),
+        ).pack(pady=(0, 10), padx=10, anchor=tk.W)
 
         setup = ttk.Frame(scrollable)
-        setup.pack(fill=tk.X, padx=10, pady=(0, 8))
+        setup.pack(fill=tk.X, padx=10, pady=(0, 6))
         self.tool_status_var = tk.StringVar(value="Checking setup…")
-        tk.Label(setup, textvariable=self.tool_status_var, wraplength=880, justify=tk.LEFT).pack(
-            side=tk.LEFT, fill=tk.X, expand=True
-        )
+        tk.Label(
+            setup,
+            textvariable=self.tool_status_var,
+            wraplength=720,
+            justify=tk.LEFT,
+            font=("Segoe UI", 9),
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
         self.install_tools_btn = ttk.Button(
-            setup, text="Install migration tools", command=self._download_tools, width=22
+            setup, text="Set up tools", command=self._download_tools, width=12
         )
         self.install_tools_btn.pack(side=tk.RIGHT, padx=(8, 0))
 
         conn = ttk.Frame(scrollable)
         conn.pack(fill=tk.X, padx=10, pady=4)
-        left = ttk.LabelFrame(conn, text="Source", padding=8)
+        left = ttk.LabelFrame(conn, text="Where data is now (source)", padding=8)
         left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 4))
-        right = ttk.LabelFrame(conn, text="Target (Azure MySQL)", padding=8)
+        right = ttk.LabelFrame(conn, text="Where data is going (Azure MySQL)", padding=8)
         right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(4, 0))
 
         self.src_server_var = tk.StringVar()
@@ -128,7 +141,7 @@ class MydumperTab:
 
         self.dest_server_var = tk.StringVar()
         self.dest_db_var = tk.StringVar()
-        self.dest_auth_var = tk.StringVar(value="sql")
+        self.dest_auth_var = self.main_window.shared_dest_auth
         self.dest_user_var = tk.StringVar()
         self.dest_password_var = tk.StringVar()
         self.dest_db_type_var = tk.StringVar(value="mysql")
@@ -161,82 +174,157 @@ class MydumperTab:
             port_var=self.dest_port_var,
         )
 
-        paths_frame = ttk.LabelFrame(scrollable, text="Backup files", padding=8)
-        paths_frame.pack(fill=tk.X, padx=10, pady=4)
+        paths_frame = ttk.LabelFrame(scrollable, text="Backup location", padding=8)
+        paths_frame.pack(fill=tk.X, padx=10, pady=6)
         row_bk = ttk.Frame(paths_frame)
         row_bk.pack(fill=tk.X, pady=2)
-        ttk.Label(row_bk, text="Save backup to").pack(side=tk.LEFT)
-        ttk.Entry(row_bk, textvariable=self.work_dir_var, width=52).pack(
+        ttk.Label(row_bk, text="Folder on this PC").pack(side=tk.LEFT)
+        ttk.Entry(row_bk, textvariable=self.work_dir_var, width=48).pack(
             side=tk.LEFT, padx=6, fill=tk.X, expand=True
         )
         ttk.Button(row_bk, text="Browse…", command=self._browse_work_dir).pack(side=tk.LEFT)
-        row_rs = ttk.Frame(paths_frame)
-        row_rs.pack(fill=tk.X, pady=2)
-        ttk.Label(row_rs, text="Restore from").pack(side=tk.LEFT)
-        ttk.Entry(row_rs, textvariable=self.dump_dir_var, width=52).pack(
-            side=tk.LEFT, padx=6, fill=tk.X, expand=True
-        )
-        ttk.Button(row_rs, text="Browse…", command=self._browse_dump_dir).pack(side=tk.LEFT)
+        self.est_size_var = tk.StringVar(value="Estimated database size: —")
         tk.Label(
             paths_frame,
-            text="Backup creates a new folder under “Save backup to”. Restore uses the folder you pick (contains dump.sql or mydumper files).",
-            fg="gray",
-            wraplength=880,
-            justify=tk.LEFT,
+            textvariable=self.est_size_var,
+            fg="#333",
+            font=("Segoe UI", 9),
+        ).pack(anchor=tk.W, pady=(6, 0))
+        ttk.Button(
+            paths_frame,
+            text="Refresh size estimate",
+            command=self._refresh_size_estimate,
+            width=20,
         ).pack(anchor=tk.W, pady=(4, 0))
 
-        run = ttk.LabelFrame(scrollable, text="Actions", padding=8)
+        prog = ttk.LabelFrame(scrollable, text="Progress", padding=10)
+        prog.pack(fill=tk.X, padx=10, pady=6)
+        self.phase_var = tk.StringVar(value="Ready — click Start migration when connections are filled in.")
+        tk.Label(prog, textvariable=self.phase_var, font=("Segoe UI", 10)).pack(anchor=tk.W)
+        self.overall_progress = ttk.Progressbar(prog, mode="determinate", maximum=100, length=400)
+        self.overall_progress.pack(fill=tk.X, pady=(8, 4))
+        self.overall_pct_var = tk.StringVar(value="Overall: 0%")
+        tk.Label(prog, textvariable=self.overall_pct_var, font=("Segoe UI", 9), fg="gray").pack(anchor=tk.W)
+        self.step_progress = ttk.Progressbar(prog, mode="determinate", maximum=100, length=400)
+        self.step_progress.pack(fill=tk.X, pady=(8, 4))
+        self.step_pct_var = tk.StringVar(value="")
+        tk.Label(prog, textvariable=self.step_pct_var, font=("Segoe UI", 9), fg="gray").pack(anchor=tk.W)
+        self.disk_var = tk.StringVar(value="")
+        tk.Label(prog, textvariable=self.disk_var, font=("Segoe UI", 9), fg="#444").pack(anchor=tk.W, pady=(4, 0))
+        self.activity_var = tk.StringVar(value="")
+        tk.Label(
+            prog,
+            textvariable=self.activity_var,
+            font=("Segoe UI", 9),
+            fg="#1e40af",
+            wraplength=700,
+            justify=tk.LEFT,
+        ).pack(anchor=tk.W, pady=(6, 0))
+
+        run = ttk.Frame(scrollable)
         run.pack(fill=tk.X, padx=10, pady=12)
-        btn_row = ttk.Frame(run)
-        btn_row.pack(fill=tk.X)
-        self.backup_btn = ttk.Button(
-            btn_row, text="Backup only", command=self._run_dump, width=14
-        )
-        self.backup_btn.pack(side=tk.LEFT, padx=2)
-        self.restore_btn = ttk.Button(
-            btn_row, text="Restore only", command=self._run_load, width=14
-        )
-        self.restore_btn.pack(side=tk.LEFT, padx=2)
         self.start_btn = ttk.Button(
-            btn_row, text="Migrate (backup + restore)", command=self._run_full, width=22
+            run,
+            text="Start migration",
+            command=self._run_full,
+            width=18,
         )
-        self.start_btn.pack(side=tk.LEFT, padx=8)
-        ttk.Button(btn_row, text="Check connections", command=self._check_connections, width=16).pack(
-            side=tk.LEFT, padx=2
-        )
+        self.start_btn.pack(side=tk.LEFT, padx=(0, 8))
         self.cancel_btn = ttk.Button(
-            btn_row, text="Cancel", command=self._request_cancel, width=10, state=tk.DISABLED
+            run,
+            text="Cancel",
+            command=self._request_cancel,
+            width=10,
+            state=tk.DISABLED,
         )
-        self.cancel_btn.pack(side=tk.LEFT, padx=8)
+        self.cancel_btn.pack(side=tk.LEFT)
 
-        self.show_advanced_var = tk.BooleanVar(value=False)
-        adv_toggle = ttk.Checkbutton(
+        self.show_log_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
             scrollable,
-            text="Show advanced options",
-            variable=self.show_advanced_var,
-            command=self._toggle_advanced,
-        )
-        adv_toggle.pack(anchor=tk.W, padx=12)
+            text="Show technical log",
+            variable=self.show_log_var,
+            command=self._toggle_log,
+        ).pack(anchor=tk.W, padx=12)
 
-        self.advanced_frame = ttk.LabelFrame(scrollable, text="Advanced", padding=8)
-        self.threads_var = tk.StringVar(value="4")
-        ttk.Label(self.advanced_frame, text="Parallel threads (mydumper)").grid(
-            row=0, column=0, sticky=tk.W
+        self.log_frame = ttk.LabelFrame(scrollable, text="Log", padding=4)
+        self.log_text = scrolledtext.ScrolledText(
+            self.log_frame, height=10, wrap=tk.WORD, font=("Consolas", 9)
         )
-        ttk.Spinbox(self.advanced_frame, from_=1, to=32, width=6, textvariable=self.threads_var).grid(
-            row=0, column=1, sticky=tk.W, padx=6
-        )
-
-        log_frame = ttk.LabelFrame(scrollable, text="Log", padding=4)
-        log_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=(8, 10))
-        self.log_text = scrolledtext.ScrolledText(log_frame, height=14, wrap=tk.WORD, font=("Consolas", 9))
         self.log_text.pack(fill=tk.BOTH, expand=True)
 
-    def _toggle_advanced(self) -> None:
-        if self.show_advanced_var.get():
-            self.advanced_frame.pack(fill=tk.X, padx=10, pady=4)
+    def _toggle_log(self) -> None:
+        if self.show_log_var.get():
+            self.log_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=(4, 10))
         else:
-            self.advanced_frame.pack_forget()
+            self.log_frame.pack_forget()
+
+    def _refresh_size_estimate(self) -> None:
+        err = self._validate_source()
+        if err:
+            self.est_size_var.set(f"Estimated database size: ({err})")
+            return
+
+        def work() -> None:
+            ep = self._source_endpoint()
+            size = estimate_mysql_database_bytes(ep)
+            self._est_bytes = size
+
+            def ui() -> None:
+                if size > 0:
+                    self.est_size_var.set(f"Estimated database size on source: ~{_fmt_bytes(size)}")
+                else:
+                    self.est_size_var.set(
+                        "Estimated database size: unavailable (check source connection)"
+                    )
+
+            self.frame.after(0, ui)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _apply_saved_mysql_profiles(self) -> None:
+        try:
+            from gui.utils.server_config import load_saved_servers
+        except ImportError:
+            from azure_migration_tool.gui.utils.server_config import load_saved_servers
+
+        if not (self.src_server_var.get() or "").strip():
+            for row in load_saved_servers():
+                if not isinstance(row, dict):
+                    continue
+                db_type = (row.get("db_type") or "").strip().lower()
+                if db_type not in ("mariadb", "mysql"):
+                    continue
+                if db_type == "mysql" and "database.azure.com" in (row.get("server") or "").lower():
+                    continue
+                self._fill_endpoint_vars(row, source=True)
+                break
+        if not (self.dest_server_var.get() or "").strip():
+            for row in load_saved_servers():
+                if not isinstance(row, dict):
+                    continue
+                if (row.get("db_type") or "").strip().lower() != "mysql":
+                    continue
+                if "database.azure.com" not in (row.get("server") or "").lower():
+                    continue
+                self._fill_endpoint_vars(row, source=False)
+                break
+        self._refresh_size_estimate()
+
+    def _fill_endpoint_vars(self, row: dict, *, source: bool) -> None:
+        prefix = "src" if source else "dest"
+        server = (row.get("server") or "").strip().split(",")[0]
+        getattr(self, f"{prefix}_server_var").set(server)
+        getattr(self, f"{prefix}_user_var").set((row.get("user") or "").strip())
+        getattr(self, f"{prefix}_password_var").set(row.get("password") or "")
+        getattr(self, f"{prefix}_db_var").set((row.get("database") or "").strip())
+        port = (row.get("port") or "").strip()
+        if port:
+            getattr(self, f"{prefix}_port_var").set(str(port).split(",")[0])
+        db_type = (row.get("db_type") or ("mariadb" if source else "mysql")).strip().lower()
+        getattr(self, f"{prefix}_db_type_var").set(db_type)
+        if not source and "database.azure.com" in server.lower():
+            self.dest_ssl_var.set(True)
 
     def _on_source_db_changed(self, *_: object) -> None:
         if (self.dest_db_var.get() or "").strip():
@@ -249,34 +337,123 @@ class MydumperTab:
         host = (self.dest_server_var.get() or "").lower()
         if "database.azure.com" in host or "mysql.database.azure.com" in host:
             self.dest_ssl_var.set(True)
+            if (self.dest_auth_var.get() or "").strip().lower() == "sql":
+                self.dest_auth_var.set("entra_mfa")
 
     def _log(self, msg: str) -> None:
+        if not self.show_log_var.get():
+            return
+
         def _append() -> None:
             self.log_text.insert(tk.END, msg + "\n")
             self.log_text.see(tk.END)
 
-        self.frame.after(0, _append)
+        try:
+            root = self.frame.winfo_toplevel()
+        except tk.TclError:
+            root = self.frame
+        root.after(0, _append)
+
+    def _update_progress_ui(
+        self,
+        phase: str,
+        step_pct: float,
+        current: int,
+        goal: int,
+        detail: str = "",
+    ) -> None:
+        labels = {
+            "preflight": "Checking connections and tools…",
+            "backup": "Step 1 of 2 — Backing up database…",
+            "restore": "Step 2 of 2 — Loading into Azure…",
+            "done": "Migration complete.",
+        }
+        phase_text = labels.get(phase, phase)
+        if detail:
+            self.phase_var.set(phase_text)
+            self.activity_var.set(detail)
+        else:
+            self.phase_var.set(phase_text)
+        step_pct = max(0.0, min(100.0, step_pct))
+        if phase == "backup":
+            overall = step_pct * 0.5
+        elif phase == "restore":
+            overall = 50.0 + step_pct * 0.5
+        elif phase == "done":
+            overall = 100.0
+        else:
+            overall = min(5.0, step_pct)
+
+        self.step_progress["value"] = step_pct
+        self.overall_progress["value"] = overall
+        self.overall_pct_var.set(f"Overall: {overall:.0f}%")
+        if phase in ("backup", "restore"):
+            name = "Backup" if phase == "backup" else "Restore"
+            if goal > 0:
+                self.step_pct_var.set(f"{name}: {step_pct:.0f}%  ({_fmt_bytes(current)} of ~{_fmt_bytes(goal)})")
+            else:
+                self.step_pct_var.set(f"{name}: {_fmt_bytes(current)} copied so far")
+        elif phase == "done":
+            self.step_pct_var.set("Restore: 100%")
+        else:
+            self.step_pct_var.set("")
+
+        if phase == "backup":
+            if current > 0:
+                self.disk_var.set(f"Backup file on disk: {_fmt_bytes(current)}")
+            elif goal > 0:
+                self.disk_var.set(f"Target backup size (estimate): ~{_fmt_bytes(goal)}")
+        elif phase == "restore":
+            if current > 0:
+                self.disk_var.set(f"Data on Azure (approx.): {_fmt_bytes(current)}")
+            elif goal > 0:
+                self.disk_var.set(f"Expected load size: ~{_fmt_bytes(goal)}")
+        elif phase == "done":
+            self.disk_var.set(f"Finished — about {_fmt_bytes(current or goal)} on target")
+            self.activity_var.set(detail or "All steps completed successfully.")
+
         if hasattr(self.main_window, "update_status"):
-            self.main_window.update_status((msg or "")[:120])
+            self.main_window.update_status(f"{labels.get(phase, phase)} {overall:.0f}%")
+
+    def _migration_progress(
+        self,
+        phase: str,
+        pct: float,
+        current: int,
+        goal: int,
+        detail: str = "",
+    ) -> None:
+        def ui() -> None:
+            self._update_progress_ui(phase, pct, current, goal, detail)
+
+        try:
+            root = self.frame.winfo_toplevel()
+        except tk.TclError:
+            root = self.frame
+        root.after(0, ui)
+
+    def _reset_progress_ui(self) -> None:
+        self.phase_var.set("Starting…")
+        self.overall_progress["value"] = 0
+        self.step_progress["value"] = 0
+        self.overall_pct_var.set("Overall: 0%")
+        self.step_pct_var.set("")
+        self.disk_var.set("")
+        self.activity_var.set("")
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
-        state = tk.DISABLED if busy else tk.NORMAL
-        self.backup_btn.configure(state=state)
-        self.restore_btn.configure(state=state)
-        self.start_btn.configure(state=state)
+        self.start_btn.configure(state=tk.DISABLED if busy else tk.NORMAL)
         self.cancel_btn.configure(state=tk.NORMAL if busy else tk.DISABLED)
 
     def _refresh_tool_status(self) -> None:
         prepare_mydumper_env()
         line, detail, can_migrate = migration_tools_ui_status()
         self.tool_status_var.set(line)
-        if detail:
-            self._log(detail)
         if can_migrate:
             self.install_tools_btn.configure(text="Update tools")
         else:
-            self.install_tools_btn.configure(text="Install migration tools")
+            self.install_tools_btn.configure(text="Set up tools")
 
     def _ensure_engine_or_prompt(self) -> bool:
         if migration_engine_ready():
@@ -302,27 +479,22 @@ class MydumperTab:
                 self.frame.after(
                     0,
                     lambda: messagebox.showinfo(
-                        "Install migration tools",
+                        "Set up tools",
                         "Migration tools are ready. You can start migration.",
                     ),
                 )
             else:
-                self.frame.after(0, lambda: messagebox.showwarning("Install migration tools", msg))
+                self.frame.after(0, lambda: messagebox.showwarning("Set up tools", msg))
 
         if blocking:
             work()
         else:
-            self._run_in_thread(work, disable_start=False)
+            threading.Thread(target=work, daemon=True).start()
 
     def _browse_work_dir(self) -> None:
-        path = filedialog.askdirectory(title="Staging folder")
+        path = filedialog.askdirectory(title="Folder for backup files")
         if path:
             self.work_dir_var.set(path)
-
-    def _browse_dump_dir(self) -> None:
-        path = filedialog.askdirectory(title="Dump folder")
-        if path:
-            self.dump_dir_var.set(path)
 
     def _parse_port(self, raw: str, db_type: str) -> int:
         text = (raw or "").strip()
@@ -341,6 +513,7 @@ class MydumperTab:
             password=self.src_password_var.get() or "",
             database=(self.src_db_var.get() or "").strip(),
             use_ssl=bool(self.src_ssl_var.get()),
+            auth=(self.src_auth_var.get() or "sql").strip().lower(),
         )
 
     def _target_endpoint(self) -> MysqlEndpoint:
@@ -351,23 +524,17 @@ class MydumperTab:
             password=self.dest_password_var.get() or "",
             database=(self.dest_db_var.get() or "").strip(),
             use_ssl=bool(self.dest_ssl_var.get()),
+            auth=(self.dest_auth_var.get() or "entra_mfa").strip().lower(),
         )
 
     def _migration_options(self) -> MydumperOptions:
-        try:
-            threads = int((self.threads_var.get() or "4").strip())
-        except ValueError:
-            threads = 4
         return MydumperOptions(
-            threads=max(1, threads),
+            threads=4,
             compress=True,
             less_locking=True,
             routines=True,
             triggers=True,
             events=False,
-            table_regex="",
-            mydumper_exe="",
-            myloader_exe="",
         )
 
     def _validate_source(self) -> Optional[str]:
@@ -386,65 +553,31 @@ class MydumperTab:
             return "Enter the target user name."
         return None
 
-    def _resolve_dump_dir(self, *, for_load: bool) -> Path:
-        custom = (self.dump_dir_var.get() or "").strip()
-        if custom:
-            p = Path(custom)
-            if for_load and not p.is_dir():
-                raise ValueError(f"Dump folder not found:\n{p}")
-            return p
-        work = Path((self.work_dir_var.get() or "").strip() or ".")
-        return default_dump_dir(work, self._source_endpoint().database)
-
-    def _run_in_thread(self, worker: Callable[[], None], *, disable_start: bool = True) -> None:
+    def _run_in_thread(self, worker: Callable[[], None]) -> None:
         if self._busy:
             return
         self._cancel.clear()
-        if disable_start:
-            self._set_busy(True)
+        self._set_busy(True)
+        self._reset_progress_ui()
 
         def _wrap() -> None:
             try:
                 worker()
             except Exception as e:
                 self._log(f"ERROR: {e}")
-                self.frame.after(0, lambda: messagebox.showerror("MySQL migration", str(e)))
+                self.frame.after(0, lambda: messagebox.showerror("Migration", str(e)))
+                self.frame.after(
+                    0,
+                    lambda: self.phase_var.set("Migration stopped — see message or enable technical log."),
+                )
             finally:
-                if disable_start:
-                    self.frame.after(0, lambda: self._set_busy(False))
+                self.frame.after(0, lambda: self._set_busy(False))
 
         threading.Thread(target=_wrap, daemon=True).start()
 
     def _request_cancel(self) -> None:
         self._cancel.set()
-        self._log("Cancel requested…")
-
-    def _check_connections(self) -> None:
-        err = self._validate_source() or self._validate_target()
-        if err:
-            messagebox.showwarning("Check connections", err)
-            return
-
-        def work() -> None:
-            self._log("Checking source…")
-            ok_s, msg_s = test_mysql_endpoint(self._source_endpoint())
-            self._log(msg_s)
-            self._log("Checking target…")
-            ok_t, msg_t = test_mysql_endpoint(self._target_endpoint())
-            self._log(msg_t)
-            if ok_s and ok_t:
-                self.frame.after(
-                    0, lambda: messagebox.showinfo("Check connections", "Source and target are reachable.")
-                )
-            else:
-                self.frame.after(
-                    0,
-                    lambda: messagebox.showwarning(
-                        "Check connections", "One or both connections failed — see the log."
-                    ),
-                )
-
-        self._run_in_thread(work, disable_start=False)
+        self.phase_var.set("Cancelling…")
 
     def _run_full(self) -> None:
         err = self._validate_source() or self._validate_target()
@@ -455,10 +588,18 @@ class MydumperTab:
             return
         source = self._source_endpoint()
         target = self._target_endpoint()
+        if not messagebox.askyesno(
+            "Confirm migration",
+            "Data will be copied using these connections:\n\n"
+            f"Source server:  {source.host}:{source.port}\n"
+            f"Source database:  {source.database}\n\n"
+            f"Target server:  {target.host}:{target.port}\n"
+            f"Target database:  {target.database}\n\n"
+            "Continue?",
+        ):
+            return
         opts = self._migration_options()
         work_dir = Path((self.work_dir_var.get() or "").strip() or ".")
-        dump_custom = (self.dump_dir_var.get() or "").strip()
-        dump_dir = Path(dump_custom) if dump_custom else None
 
         def work() -> None:
             self._log("Running preflight…")
@@ -467,73 +608,26 @@ class MydumperTab:
                 self._log(line)
             if not ok:
                 raise RuntimeError("Preflight failed — fix connection or setup issues above.")
-            self._log("Starting migration (dump then load)…")
             out = run_full_migration(
                 source,
                 target,
                 work_dir,
                 opts,
                 self._log,
-                dump_dir=dump_dir,
                 cancel=self._cancel,
+                progress_callback=self._migration_progress,
             )
             self.dump_dir_var.set(str(out))
-            self._log("Migration finished.")
-            self.frame.after(
-                0, lambda: messagebox.showinfo("Start migration", "Migration completed successfully.")
-            )
-
-        self._run_in_thread(work)
-
-    def _run_dump(self) -> None:
-        err = self._validate_source()
-        if err:
-            messagebox.showwarning("Backup only", err)
-            return
-        if not self._ensure_engine_or_prompt():
-            return
-        source = self._source_endpoint()
-        opts = self._migration_options()
-        out = self._resolve_dump_dir(for_load=False)
-
-        def work() -> None:
-            self._log(f"Backing up to {out}…")
-            run_mydumper(source, out, opts, self._log, cancel=self._cancel)
-            self.dump_dir_var.set(str(out))
-            self._log("Backup finished.")
+            dest_db = target.database
+            dest_host = target.host
             self.frame.after(
                 0,
-                lambda: messagebox.showinfo("Backup only", f"Backup completed.\n\n{out}"),
+                lambda: messagebox.showinfo(
+                    "Migration complete",
+                    "Your database has been copied to Azure MySQL.\n\n"
+                    f"Target: `{dest_db}` on {dest_host}\n\n"
+                    "In Data Validation, use the same target server and database name to verify.",
+                ),
             )
-
-        self._run_in_thread(work)
-
-    def _run_load(self) -> None:
-        err = self._validate_target()
-        if err:
-            messagebox.showwarning("Restore only", err)
-            return
-        dump_path = (self.dump_dir_var.get() or "").strip()
-        if not dump_path:
-            messagebox.showwarning(
-                "Restore only",
-                "Choose a folder under Restore from (previous backup).",
-            )
-            return
-        if not self._ensure_engine_or_prompt():
-            return
-        try:
-            inp = self._resolve_dump_dir(for_load=True)
-        except ValueError as e:
-            messagebox.showwarning("Restore only", str(e))
-            return
-        target = self._target_endpoint()
-        opts = self._migration_options()
-
-        def work() -> None:
-            self._log(f"Restoring from {inp}…")
-            run_myloader(target, inp, opts, self._log, cancel=self._cancel)
-            self._log("Restore finished.")
-            self.frame.after(0, lambda: messagebox.showinfo("Restore only", "Restore completed successfully."))
 
         self._run_in_thread(work)

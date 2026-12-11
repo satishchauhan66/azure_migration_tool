@@ -61,7 +61,11 @@ DB_TYPE_TO_INTERNAL = {v: k for k, v in DB_TYPE_DISPLAY.items()}
 MYSQL_AUTH_DISPLAY = {
     "sql": "SQL login",
     "windows": "Windows login (Kerberos/GSSAPI)",
+    "entra_mfa": "Microsoft account (with MFA)",
+    "azure_cli": "Azure CLI (az login)",
+    "device_code": "Microsoft account (device code)",
 }
+MYSQL_ENTRA_AUTHS = frozenset({"entra_mfa", "azure_cli", "device_code"})
 MYSQL_AUTH_TO_INTERNAL = {v: k for k, v in MYSQL_AUTH_DISPLAY.items()}
 AUTH_DISPLAY = {
     "entra_mfa": "Microsoft account (with MFA)",
@@ -72,6 +76,10 @@ AUTH_DISPLAY = {
     "windows": "Windows login",
 }
 AUTH_TO_INTERNAL = {v: k for k, v in AUTH_DISPLAY.items()}
+
+
+def _azure_mysql_host(host: str) -> bool:
+    return "mysql.database.azure.com" in (host or "").strip().lower()
 
 
 class ConnectionWidget:
@@ -301,6 +309,14 @@ class ConnectionWidget:
         ):
             widget.grid_remove()
 
+    def refresh_from_shared_vars(self) -> None:
+        """Sync combo labels and field visibility when StringVars change elsewhere (e.g. another tab)."""
+        self._sync_db_type_display()
+        self._sync_auth_display()
+        self._update_port_visibility()
+        self._update_schema_visibility()
+        self._update_auth_visibility()
+
     def _on_db_type_combo_selected(self, event=None):
         """When user selects a database type from the combo, store internal value and update UI."""
         display = self._db_type_display_var.get()
@@ -351,8 +367,10 @@ class ConnectionWidget:
         elif is_mysql_db_type(db_type):
             self.server_label.config(text="Host:")
             self.db_combo['values'] = []
-            self.auth_var.set("sql")
-            self._auth_display_var.set(MYSQL_AUTH_DISPLAY.get("sql", "sql"))
+            auth_l = (self.auth_var.get() or "").strip().lower()
+            if auth_l not in MYSQL_AUTH_DISPLAY:
+                self.auth_var.set("sql")
+            self._sync_auth_display()
         else:
             self.server_label.config(text="Server:")
             self.auth_var.set("entra_mfa")
@@ -473,8 +491,14 @@ class ConnectionWidget:
         password = (self.password_var.get() or "").strip()
         auth = (self.auth_var.get() or "sql").strip()
 
-        if not all([server, user]) and auth != "windows":
-            messagebox.showwarning("Warning", "Please fill in Host and User first.")
+        if not server:
+            messagebox.showwarning("Warning", "Please fill in Host first.")
+            return
+        if auth in ("entra_mfa", "device_code") and not user:
+            messagebox.showwarning("Warning", "User is required for Microsoft Entra authentication.")
+            return
+        if auth == "sql" and not user:
+            messagebox.showwarning("Warning", "Please fill in User first.")
             return
 
         current_schema = self.schema_var.get()
@@ -548,10 +572,21 @@ class ConnectionWidget:
             self.auth_label.grid()
             self.auth_combo.grid()
             self.auth_combo.configure(values=list(MYSQL_AUTH_DISPLAY.values()))
-            internal = MYSQL_AUTH_TO_INTERNAL.get(self._auth_display_var.get()) or auth
-            if internal not in MYSQL_AUTH_DISPLAY:
+            picked = MYSQL_AUTH_TO_INTERNAL.get(self._auth_display_var.get())
+            if picked and picked in MYSQL_AUTH_DISPLAY:
+                if picked != auth:
+                    self.auth_var.set(picked)
+                    auth = picked
+            elif auth in MYSQL_AUTH_DISPLAY:
+                self._auth_display_var.set(MYSQL_AUTH_DISPLAY[auth])
+            elif auth in ("entra_password",):
+                self.auth_var.set("entra_mfa")
+                self._auth_display_var.set(MYSQL_AUTH_DISPLAY["entra_mfa"])
+                auth = "entra_mfa"
+            else:
                 self.auth_var.set("sql")
                 self._auth_display_var.set(MYSQL_AUTH_DISPLAY["sql"])
+                auth = "sql"
             if auth == "windows":
                 self.user_label.grid()
                 self.user_combo.grid()
@@ -561,6 +596,30 @@ class ConnectionWidget:
                     text="Uses Windows/Kerberos when the server supports GSSAPI authentication"
                 )
                 self.windows_auth_hint.grid()
+            elif auth == "azure_cli":
+                self.windows_auth_hint.config(
+                    text=(
+                        "Azure CLI (az login) — Entra login name still required "
+                        "(your UPN or Entra group name for group admins); SSL required"
+                    )
+                )
+                self.windows_auth_hint.grid()
+                self.user_label.grid()
+                self.user_combo.grid()
+                self.password_label.grid_remove()
+                self.password_entry.grid_remove()
+            elif auth in ("entra_mfa", "device_code"):
+                self.windows_auth_hint.config(
+                    text=(
+                        "Azure MySQL Entra login: your UPN or the Entra group name if the "
+                        "server admin is a group; token is the password; SSL required"
+                    )
+                )
+                self.windows_auth_hint.grid()
+                self.user_label.grid()
+                self.user_combo.grid()
+                self.password_label.grid_remove()
+                self.password_entry.grid_remove()
             else:
                 self.windows_auth_hint.grid_remove()
                 self.user_label.grid()
@@ -664,7 +723,9 @@ class ConnectionWidget:
             # Auto-fill connection details - ensure all values are set correctly
             server = config.get('server', '').strip()
             auth = config.get('auth', 'entra_mfa').strip()
-            user = config.get('user', '').strip()
+            user = (config.get('user') or '').strip()
+            if auth in MYSQL_ENTRA_AUTHS and config.get('entra_user'):
+                user = str(config.get("entra_user")).strip()
             password = config.get('password', '').strip()
             db_type = config.get('db_type', 'sqlserver').strip()
             port = config.get('port', '50000').strip()
@@ -790,7 +851,23 @@ class ConnectionWidget:
             except ValueError:
                 messagebox.showerror("Error", f"Invalid port number: '{port}'.")
                 return
-            if auth != "windows":
+            if auth == "windows":
+                pass
+            elif auth in MYSQL_ENTRA_AUTHS:
+                if _azure_mysql_host(server) and not user:
+                    messagebox.showwarning(
+                        "Warning",
+                        "Entra login name is required (your UPN or the Entra group name "
+                        "if the server admin is a group).",
+                    )
+                    return
+                if auth in ("entra_mfa", "device_code") and not user:
+                    messagebox.showwarning(
+                        "Warning",
+                        "User (Entra principal) is required for Microsoft Entra authentication.",
+                    )
+                    return
+            else:
                 if not user:
                     messagebox.showwarning("Warning", "User is required for MySQL/MariaDB SQL login.")
                     return
@@ -946,7 +1023,9 @@ class ConnectionWidget:
                         user=user,
                         password=password,
                         auth=auth,
-                        timeout=10,
+                        timeout=30,
+                        use_ssl=_azure_mysql_host(server)
+                        or auth in MYSQL_ENTRA_AUTHS,
                     )
                     self.frame.after(0, lambda: self._update_database_list(databases, current_db))
                 else:
@@ -1092,10 +1171,20 @@ class ConnectionWidget:
                 messagebox.showwarning("Warning", "Password is required for DB2 connection.")
                 return
         elif is_mysql_db_type(db_type):
-            if auth not in ("windows",) and not user:
+            server_host = (server or "").strip()
+            if auth in MYSQL_ENTRA_AUTHS and _azure_mysql_host(server_host) and not user:
+                messagebox.showwarning(
+                    "Warning",
+                    "Entra login name is required (UPN or Entra group name for group admins).",
+                )
+                return
+            if auth in ("entra_mfa", "device_code") and not user:
+                messagebox.showwarning("Warning", "User is required for Microsoft Entra authentication.")
+                return
+            if auth not in ("windows",) + tuple(MYSQL_ENTRA_AUTHS) and not user:
                 messagebox.showwarning("Warning", "User is required for MySQL/MariaDB SQL login.")
                 return
-            if auth not in ("windows",) and not password:
+            if auth not in ("windows",) + tuple(MYSQL_ENTRA_AUTHS) and not password:
                 messagebox.showwarning("Warning", "Password is required for MySQL/MariaDB SQL login.")
                 return
         else:

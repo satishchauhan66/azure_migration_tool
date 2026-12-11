@@ -15,6 +15,37 @@ from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
+MYSQL_ENTRA_AUTHS = frozenset({"entra_mfa", "azure_cli", "device_code"})
+
+
+def _is_azure_mysql_host(host: str) -> bool:
+    return "mysql.database.azure.com" in (host or "").strip().lower()
+
+
+def resolve_mysql_login(
+    host: str,
+    *,
+    user: str,
+    password: Optional[str],
+    auth: str,
+    use_ssl: bool,
+) -> tuple[str, str, bool]:
+    """Return (user, password, use_ssl) for connectors and mysql CLI defaults."""
+    auth_l = (auth or "sql").strip().lower()
+    if auth_l in MYSQL_ENTRA_AUTHS:
+        try:
+            from azure_token_cache import get_mysql_aad_access_token
+        except ImportError:
+            from azure_migration_tool.azure_token_cache import get_mysql_aad_access_token
+
+        return (
+            (user or "").strip(),
+            get_mysql_aad_access_token(auth_l, user or ""),
+            True,
+        )
+    ssl = bool(use_ssl) or _is_azure_mysql_host(host)
+    return ((user or "").strip(), password or "", ssl)
+
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _MARIADB_VERSION_DIR = "mariadb-10.11.10-winx64"
 
@@ -109,6 +140,7 @@ def _connect_mariadb(
     password: str,
     auth: str,
     timeout: int,
+    use_ssl: bool = False,
 ) -> Any:
     import mariadb
 
@@ -130,8 +162,17 @@ def _connect_mariadb(
             kwargs["user"] = uname
         kwargs["password"] = ""
     else:
-        kwargs["user"] = (user or "").strip()
-        kwargs["password"] = password or ""
+        login_user, login_password, need_ssl = resolve_mysql_login(
+            host,
+            user=user,
+            password=password,
+            auth=auth,
+            use_ssl=use_ssl,
+        )
+        kwargs["user"] = login_user
+        kwargs["password"] = login_password
+        if need_ssl:
+            kwargs["ssl"] = True
 
     lib_dir = _bundled_lib_dir()
     if lib_dir:
@@ -151,18 +192,30 @@ def _connect_pymysql(
     user: str,
     password: str,
     timeout: int,
+    use_ssl: bool = False,
+    auth: str = "sql",
 ) -> Any:
     import pymysql
 
-    return pymysql.connect(
+    login_user, login_password, need_ssl = resolve_mysql_login(
+        host,
+        user=user,
+        password=password,
+        auth=auth,
+        use_ssl=use_ssl,
+    )
+    connect_kwargs: Dict[str, Any] = dict(
         host=host.strip(),
         port=int(port),
-        user=(user or "").strip(),
-        password=password or "",
+        user=login_user,
+        password=login_password,
         database=(database or "").strip() or None,
         connect_timeout=int(timeout),
         charset="utf8mb4",
     )
+    if need_ssl:
+        connect_kwargs["ssl"] = {"ssl": {}}
+    return pymysql.connect(**connect_kwargs)
 
 
 def connect_to_mysql_mariadb(
@@ -173,11 +226,12 @@ def connect_to_mysql_mariadb(
     password: Optional[str] = None,
     auth: str = "sql",
     timeout: int = 30,
+    use_ssl: bool = False,
     logger_obj=None,
 ) -> Any:
     """
     Open a MySQL or MariaDB connection.
-    auth: 'sql' (default) or 'windows' (Kerberos/GSSAPI when server and client support it).
+    auth: sql, windows, entra_mfa, azure_cli, or device_code (Entra for Azure MySQL).
     """
     log = logger_obj or logger
     errors: List[str] = []
@@ -193,55 +247,61 @@ def connect_to_mysql_mariadb(
                 "Run: python -m pip install mariadb pymysql"
             ) from install_err
 
-    if _has_mariadb_connector():
+    auth_l = (auth or "sql").strip().lower()
+    entra = auth_l in MYSQL_ENTRA_AUTHS
+    drivers = ("pymysql", "mariadb") if entra else ("mariadb", "pymysql")
+
+    for driver in drivers:
+        if driver == "mariadb":
+            if not _has_mariadb_connector():
+                errors.append("mariadb package not installed")
+                continue
+            try:
+                conn = _connect_mariadb(
+                    host=host,
+                    port=port,
+                    database=database,
+                    user=user,
+                    password=password or "",
+                    auth=auth,
+                    timeout=timeout,
+                    use_ssl=use_ssl,
+                )
+                if log:
+                    log.info(
+                        "Connected to MySQL/MariaDB via mariadb connector (%s:%s)", host, port
+                    )
+                return conn
+            except Exception as e:
+                errors.append(f"mariadb: {e}")
+            continue
+
+        if not _has_pymysql():
+            errors.append("pymysql package not installed")
+            continue
+        if auth_l == "windows":
+            raise RuntimeError(
+                "Windows (GSSAPI/Kerberos) auth for MySQL/MariaDB requires the 'mariadb' connector. "
+                "Install with: pip install mariadb"
+            )
         try:
-            conn = _connect_mariadb(
+            conn = _connect_pymysql(
                 host=host,
                 port=port,
                 database=database,
                 user=user,
                 password=password or "",
-                auth=auth,
                 timeout=timeout,
+                use_ssl=use_ssl,
+                auth=auth,
             )
             if log:
-                log.info("Connected to MySQL/MariaDB via mariadb connector (%s:%s)", host, port)
+                log.info("Connected to MySQL/MariaDB via pymysql (%s:%s)", host, port)
             return conn
         except Exception as e:
-            errors.append(f"mariadb: {e}")
+            errors.append(f"pymysql: {e}")
 
-    try:
-        import pymysql  # noqa: F401
-    except ImportError as e:
-        raise RuntimeError(
-            "MySQL/MariaDB support requires the 'mariadb' or 'pymysql' package. "
-            f"Install into {sys.executable}: python -m pip install mariadb pymysql\n"
-            f"Details: {errors or [e]}"
-        ) from e
-
-    if (auth or "sql").strip().lower() == "windows":
-        raise RuntimeError(
-            "Windows (GSSAPI/Kerberos) auth for MySQL/MariaDB requires the 'mariadb' connector. "
-            "Install with: pip install mariadb"
-        )
-
-    try:
-        conn = _connect_pymysql(
-            host=host,
-            port=port,
-            database=database,
-            user=user,
-            password=password or "",
-            timeout=timeout,
-        )
-        if log:
-            log.info("Connected to MySQL/MariaDB via pymysql (%s:%s)", host, port)
-        return conn
-    except Exception as e:
-        errors.append(f"pymysql: {e}")
-        raise RuntimeError(
-            "Failed to connect to MySQL/MariaDB.\n" + "\n".join(errors)
-        ) from e
+    raise RuntimeError("Failed to connect to MySQL/MariaDB.\n" + "\n".join(errors))
 
 
 def list_mysql_databases(
@@ -251,6 +311,7 @@ def list_mysql_databases(
     password: Optional[str],
     auth: str = "sql",
     timeout: int = 15,
+    use_ssl: bool = False,
 ) -> List[str]:
     """List user databases (excludes system schemas)."""
     conn = connect_to_mysql_mariadb(
@@ -261,6 +322,7 @@ def list_mysql_databases(
         password=password,
         auth=auth,
         timeout=timeout,
+        use_ssl=use_ssl,
     )
     try:
         cur = conn.cursor()
