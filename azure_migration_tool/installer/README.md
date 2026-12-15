@@ -80,6 +80,35 @@ You must have **NSIS** installed (e.g. from https://nsis.sourceforge.io/ or `cho
 
 **DB2 JDBC:** Bundled inside the exe. `build_exe.py` and `build_installer.ps1` fetch `db2jcc4.jar` into `drivers/` at **build time** and PyInstaller embeds it. Target PCs do **not** download the driver. Optional helper: `.\installer\download_db2_jdbc.ps1`. Also use `-IncludeJava` so Java is in the setup for JDBC.
 
+## Code signing (SmartScreen / Publisher name)
+
+Unsigned setups show **Publisher: Unknown** and SmartScreen “not commonly downloaded.” CI can sign releases when GitHub **repository secrets** are set:
+
+| Secret | Value |
+|--------|--------|
+| `WINDOWS_SIGNING_CERT_BASE64` | Base64 of your `.pfx` code-signing certificate |
+| `WINDOWS_SIGNING_CERT_PASSWORD` | PFX password (leave empty in GitHub if none) |
+
+Create the base64 locally (PowerShell):
+
+```powershell
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("C:\path\to\codesign.pfx")) | Set-Clipboard
+```
+
+GitHub: **Settings → Secrets and variables → Actions → New repository secret**.
+
+The workflow [`.github/workflows/build.yml`](../../.github/workflows/build.yml) runs `installer\sign_windows_artifacts.ps1` after the app exe is built (before NSIS) and again on the setup exe. If secrets are missing, signing is skipped and builds behave as before.
+
+Local signing (same env vars):
+
+```powershell
+$env:WINDOWS_SIGNING_CERT_BASE64 = "..."
+$env:WINDOWS_SIGNING_CERT_PASSWORD = "..."
+.\installer\sign_windows_artifacts.ps1   # signs dist\AzureMigrationTool_* for current __version__
+```
+
+Use an **OV** or **EV** Authenticode cert from a public CA (or [Azure Trusted Signing](https://learn.microsoft.com/en-us/azure/trusted-signing/overview) where available). EV builds SmartScreen reputation faster.
+
 ## Notes
 
 - The NSIS script does **not** modify `build_exe.py` or the PyInstaller output; it only packages the existing `dist/AzureMigrationTool.exe`.

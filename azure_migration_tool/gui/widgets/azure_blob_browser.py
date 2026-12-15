@@ -166,7 +166,14 @@ class AzureBlobBrowser(tk.Toplevel):
             label="Load subscriptions from Azure",
             command=self._kick_off_login,
         )
-        self._auth_menu.add_command(label="Refresh sign-in", command=self._on_refresh_sign_in_clicked)
+        self._auth_menu.add_command(
+            label="Refresh sign-in (az logout + login)",
+            command=self._on_refresh_sign_in_clicked,
+        )
+        self._auth_menu.add_command(
+            label="Sign in with device code",
+            command=self._on_sign_in_device_code_clicked,
+        )
         self._auth_toggle_btn.bind("<Button-3>", self._on_auth_button_right_click)
         self._auth_busy = False
 
@@ -390,22 +397,51 @@ class AzureBlobBrowser(tk.Toplevel):
         threading.Thread(target=run, daemon=True).start()
 
     def _on_sign_in_clicked(self) -> None:
+        self._run_scoped_az_sign_in(use_device_code=False)
+
+    def _on_sign_in_device_code_clicked(self) -> None:
+        if self._auth_busy:
+            return
+        self._run_scoped_az_sign_in(use_device_code=True)
+
+    def _run_scoped_az_sign_in(self, *, use_device_code: bool) -> None:
         if self._auth_busy:
             return
         self._auth_busy = True
         self._set_auth_toggle_enabled(False)
         self.signed_in_var.set("Signing in...")
-        self._set_status("Complete sign-in in the browser window if one opens.")
+        if use_device_code:
+            self._set_status("az logout, then az login --use-device-code (see message box).")
+        else:
+            self._set_status("az logout, then az login — complete sign-in in the browser window.")
+
+        def log_status(msg: str) -> None:
+            self.after(0, lambda m=msg: self._set_status(m[:200]))
+
+        def on_device_code(hint: str) -> None:
+            self.after(
+                0,
+                lambda h=hint: messagebox.showinfo(
+                    "Azure device sign-in",
+                    "Complete sign-in in your browser:\n\n" + h,
+                    parent=self,
+                ),
+            )
 
         def run() -> None:
             try:
                 try:
-                    from src.utils.azcopy_utils import run_az_login
+                    from gui.utils.azure_arm_auth import sign_in_azure
                 except ImportError:
-                    from azure_migration_tool.src.utils.azcopy_utils import run_az_login
+                    from azure_migration_tool.gui.utils.azure_arm_auth import sign_in_azure
                 clear_azure_credential_cache()
                 self._credential = None
-                ok = run_az_login(force=True)
+                ok = sign_in_azure(
+                    log_status,
+                    force=True,
+                    use_device_code=use_device_code,
+                    on_device_code=on_device_code if use_device_code else None,
+                )
             except Exception as exc:
                 ok = False
                 err = str(exc)

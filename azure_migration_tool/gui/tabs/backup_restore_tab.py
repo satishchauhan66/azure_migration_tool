@@ -3065,25 +3065,15 @@ class BackupRestoreTab:
         def run() -> None:
             try:
                 try:
-                    from src.utils.azcopy_utils import run_az_login, run_az_relogin
+                    from src.utils.azcopy_utils import run_az_logout_and_login
                 except ImportError:
-                    from azure_migration_tool.src.utils.azcopy_utils import (
-                        run_az_login,
-                        run_az_relogin,
-                    )
+                    from azure_migration_tool.src.utils.azcopy_utils import run_az_logout_and_login
                 self._clear_pc_azure_blob_session(log)
-                if relogin:
-                    ok = run_az_relogin(
-                        log,
-                        use_device_code=use_device_code,
-                        on_device_code=on_device_code if use_device_code else None,
-                    )
-                else:
-                    ok = run_az_login(
-                        log,
-                        use_device_code=use_device_code,
-                        on_device_code=on_device_code if use_device_code else None,
-                    )
+                ok = run_az_logout_and_login(
+                    log,
+                    use_device_code=use_device_code,
+                    on_device_code=on_device_code if use_device_code else None,
+                )
                 if for_local_tab:
                     self.frame.after(0, self._refresh_local_azure_tools_status)
                 else:

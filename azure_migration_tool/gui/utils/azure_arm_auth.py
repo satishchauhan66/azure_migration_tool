@@ -66,13 +66,13 @@ def clear_all_azure_auth_caches() -> None:
 
 
 def refresh_azure_sign_in(log: Optional[Callable[[str], None]] = None) -> bool:
-    """Sign out of Azure CLI and run interactive az login; clears in-app token caches."""
+    """``az logout`` then scoped ``az login``; clears in-app token caches."""
     clear_all_azure_auth_caches()
     try:
-        from azure_migration_tool.src.utils.azcopy_utils import run_az_relogin
+        from azure_migration_tool.src.utils.azcopy_utils import run_az_logout_and_login
     except ImportError:
-        from src.utils.azcopy_utils import run_az_relogin
-    return bool(run_az_relogin(log))
+        from src.utils.azcopy_utils import run_az_logout_and_login
+    return bool(run_az_logout_and_login(log))
 
 
 def azure_cli_logged_in() -> bool:
@@ -175,10 +175,40 @@ def sign_out_azure(log: Optional[Callable[[str], None]] = None) -> bool:
     return bool(run_az_logout(log))
 
 
-def sign_in_azure(log: Optional[Callable[[str], None]] = None, *, force: bool = True) -> bool:
+def sign_in_azure(
+    log: Optional[Callable[[str], None]] = None,
+    *,
+    force: bool = True,
+    use_device_code: bool = False,
+    on_device_code: Optional[Callable[[str], None]] = None,
+) -> bool:
+    """
+    Azure CLI sign-in for ARM / blob browse.
+
+    With ``force=True`` (default): ``az logout`` then ``az login --scope`` management ARM.
+    With ``force=False``: reuse an existing CLI session when already signed in.
+    """
     clear_all_azure_auth_caches()
     try:
-        from azure_migration_tool.src.utils.azcopy_utils import run_az_login
+        from azure_migration_tool.src.utils.azcopy_utils import (
+            run_az_login,
+            run_az_logout_and_login,
+        )
     except ImportError:
-        from src.utils.azcopy_utils import run_az_login
-    return bool(run_az_login(log, force=force))
+        from src.utils.azcopy_utils import run_az_login, run_az_logout_and_login
+    if force:
+        return bool(
+            run_az_logout_and_login(
+                log,
+                use_device_code=use_device_code,
+                on_device_code=on_device_code,
+            )
+        )
+    return bool(
+        run_az_login(
+            log,
+            force=False,
+            use_device_code=use_device_code,
+            on_device_code=on_device_code,
+        )
+    )

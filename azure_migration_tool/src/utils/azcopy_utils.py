@@ -23,6 +23,9 @@ try:
 except ImportError:
     from src.utils.subprocess_utils import popen_silent, run_silent
 
+# ARM token scope used by Browse Azure, subscription list, and storage key retrieval.
+AZ_ARM_LOGIN_SCOPE = "https://management.azure.com/.default"
+
 _AZCOPY_WIN_CANDIDATES = (
     r"C:\Program Files\AzCopy\azcopy.exe",
     r"C:\Program Files (x86)\Microsoft SDKs\Azure\AzCopy\AzCopy.exe",
@@ -370,7 +373,7 @@ def run_az_login(
     login_args: List[str] = ["login"]
     if tenant_id:
         login_args.extend(["--tenant", tenant_id])
-    login_args.extend(["--scope", "https://management.azure.com/.default"])
+    login_args.extend(["--scope", AZ_ARM_LOGIN_SCOPE])
     try:
         if use_device_code:
             rc, stdout, stderr = _run_cmd(
@@ -410,21 +413,49 @@ def run_az_login(
     return False
 
 
+def run_az_logout_and_login(
+    log: Optional[Callable[[str], None]] = None,
+    *,
+    use_device_code: bool = False,
+    on_device_code: Optional[Callable[[str], None]] = None,
+    tenant: str = "",
+) -> bool:
+    """
+    Run ``az logout`` then ``az login --scope <AZ_ARM_LOGIN_SCOPE>`` (interactive).
+
+    Use for Browse Azure and blob upload sign-in so ARM tokens match subscription listing.
+    """
+    _log = log or (lambda _m: None)
+    _log("az logout")
+    if not run_az_logout(_log):
+        _log("(warn) az logout did not complete — continuing with az login anyway.")
+    tenant_id = (tenant or get_azure_cli_account().get("tenant") or "").strip()
+    scope_flag = f"--scope {AZ_ARM_LOGIN_SCOPE}"
+    if tenant_id:
+        _log(f"az login --tenant <id> {scope_flag}")
+    else:
+        _log(f"az login {scope_flag}")
+    return run_az_login(
+        _log,
+        use_device_code=use_device_code,
+        on_device_code=on_device_code,
+        force=True,
+        tenant=tenant_id,
+    )
+
+
 def run_az_relogin(
     log: Optional[Callable[[str], None]] = None,
     *,
     use_device_code: bool = False,
     on_device_code: Optional[Callable[[str], None]] = None,
 ) -> bool:
-    """Sign out of Azure CLI, then run interactive ``az login`` (for MFA / token refresh)."""
-    _log = log or (lambda _m: None)
+    """Sign out of Azure CLI, then scoped ``az login`` (for MFA / token refresh)."""
     tenant = (get_azure_cli_account().get("tenant") or "").strip()
-    run_az_logout(_log)
-    return run_az_login(
-        _log,
+    return run_az_logout_and_login(
+        log,
         use_device_code=use_device_code,
         on_device_code=on_device_code,
-        force=True,
         tenant=tenant,
     )
 

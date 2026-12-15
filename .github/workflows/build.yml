@@ -89,6 +89,17 @@ jobs:
         env:
           PYTHONIOENCODING: utf-8
 
+      # Sign app exe before NSIS bundles it. Requires repo secrets (see installer/README.md).
+      - name: Sign application exe
+        shell: pwsh
+        env:
+          WINDOWS_SIGNING_CERT_BASE64: ${{ secrets.WINDOWS_SIGNING_CERT_BASE64 }}
+          WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
+        run: |
+          $ver = "${{ steps.version.outputs.build_version }}"
+          cd azure_migration_tool
+          .\installer\sign_windows_artifacts.ps1 -Path "dist\AzureMigrationTool_$ver.exe"
+
       - name: Prepare exe artifact (versioned name in dist)
         shell: pwsh
         run: |
@@ -119,6 +130,17 @@ jobs:
             "has_installer=false" >> $env:GITHUB_OUTPUT
             Write-Host "Installer not created (NSIS may be missing); standalone exe is still available." -ForegroundColor Yellow
           }
+
+      - name: Sign NSIS setup exe
+        if: steps.installer.outputs.has_installer == 'true'
+        shell: pwsh
+        env:
+          WINDOWS_SIGNING_CERT_BASE64: ${{ secrets.WINDOWS_SIGNING_CERT_BASE64 }}
+          WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
+        run: |
+          $ver = "${{ steps.version.outputs.build_version }}"
+          cd azure_migration_tool
+          .\installer\sign_windows_artifacts.ps1 -Path "dist\AzureMigrationTool_Setup_$ver.exe"
 
       - name: Prepare installer artifact
         if: steps.installer.outputs.has_installer == 'true'
