@@ -64,18 +64,26 @@ def materialize_mysql_endpoint(
     auth = (ep.auth or "sql").strip().lower()
     use_ssl = bool(ep.use_ssl) or _is_azure_mysql_host(ep.host)
     password = ep.password or ""
+    login_user = ep.user
     if auth in MYSQL_ENTRA_AUTHS:
         try:
-            from azure_token_cache import get_mysql_aad_access_token
+            from gui.utils.mysql_connection import materialize_mysql_gui_credentials
         except ImportError:
-            from azure_migration_tool.azure_token_cache import get_mysql_aad_access_token
+            from azure_migration_tool.gui.utils.mysql_connection import materialize_mysql_gui_credentials
 
-        password = get_mysql_aad_access_token(auth, ep.user or "", log=log)
-        use_ssl = True
+        login_user, password, use_ssl, _wire_auth = materialize_mysql_gui_credentials(
+            ep.host,
+            user=ep.user or "",
+            password=ep.password,
+            auth=auth,
+            use_ssl=use_ssl,
+            log=log,
+            port=int(ep.port),
+        )
     return MysqlEndpoint(
         host=ep.host,
         port=ep.port,
-        user=ep.user,
+        user=login_user,
         password=password,
         database=ep.database,
         use_ssl=use_ssl,

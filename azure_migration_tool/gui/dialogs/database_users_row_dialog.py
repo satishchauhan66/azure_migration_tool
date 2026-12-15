@@ -9,9 +9,16 @@ from tkinter import messagebox, ttk
 from typing import Any, Dict, List, Optional, Union
 
 try:
-    from gui.utils.database_utils import list_databases
+    from gui.utils.database_utils import list_databases, list_db2_databases
+    from gui.utils.db2_ssh_discovery import resolve_ssh_credentials_for_db2_row
 except ImportError:
-    from azure_migration_tool.gui.utils.database_utils import list_databases
+    from azure_migration_tool.gui.utils.database_utils import (
+        list_databases,
+        list_db2_databases,
+    )
+    from azure_migration_tool.gui.utils.db2_ssh_discovery import (
+        resolve_ssh_credentials_for_db2_row,
+    )
 
 try:
     from gui.widgets.searchable_picker import enable_combobox_typeahead
@@ -24,9 +31,17 @@ except ImportError:
     from azure_migration_tool.gui.utils import input_history as input_history_mod
 
 try:
-    from gui.utils.server_config import load_saved_servers
+    from gui.utils.server_config import (
+        get_server_config,
+        get_server_display_names,
+        load_saved_servers,
+    )
 except ImportError:
-    from azure_migration_tool.gui.utils.server_config import load_saved_servers
+    from azure_migration_tool.gui.utils.server_config import (
+        get_server_config,
+        get_server_display_names,
+        load_saved_servers,
+    )
 
 try:
     from gui.utils.canvas_mousewheel import bind_canvas_vertical_scroll
@@ -120,9 +135,20 @@ def open_database_users_row_dialog(
 
     tk.Label(
         body,
-        text="Choose the type, then enter only the fields below.",
+        text="Choose the type, or load the same saved connection as the main connection bar.",
         fg="gray",
     ).pack(anchor=tk.W, pady=(0, 8))
+
+    saved_conn_row = ttk.LabelFrame(body, text="Saved connection", padding=8)
+    saved_conn_row.pack(fill=tk.X, pady=(0, 8))
+    saved_conn_var = tk.StringVar()
+    saved_conn_combo = ttk.Combobox(
+        saved_conn_row,
+        textvariable=saved_conn_var,
+        width=48,
+        state="readonly",
+    )
+    saved_conn_combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
     platform_var = tk.StringVar(value=platform_init)
     label_var = tk.StringVar(value=str(initial.get("row_label") or ""))
@@ -389,22 +415,179 @@ def open_database_users_row_dialog(
     host_combo = ttk.Combobox(db2_panel, textvariable=host_var, width=40)
     host_combo.grid(row=0, column=1, sticky=tk.EW, **pad)
     enable_combobox_typeahead(host_combo, get_full_values=lambda: tuple(_server_full_values))
-    ttk.Label(db2_panel, text="Database").grid(row=1, column=0, sticky=tk.W, **pad)
+    ttk.Label(db2_panel, text="Catalog database").grid(row=1, column=0, sticky=tk.W, **pad)
     ttk.Entry(db2_panel, textvariable=db2_db_var, width=40).grid(row=1, column=1, sticky=tk.EW, **pad)
-    ttk.Label(db2_panel, text="User").grid(row=2, column=0, sticky=tk.W, **pad)
-    ttk.Entry(db2_panel, textvariable=db2_user_var, width=40).grid(row=2, column=1, sticky=tk.EW, **pad)
-    ttk.Label(db2_panel, text="Password").grid(row=3, column=0, sticky=tk.W, **pad)
-    ttk.Entry(db2_panel, textvariable=db2_pw_var, width=40, show="*").grid(row=3, column=1, sticky=tk.EW, **pad)
-    ttk.Label(db2_panel, text="Port").grid(row=4, column=0, sticky=tk.W, **pad)
+    tk.Label(
+        db2_panel,
+        text="Type one database you can connect to, click Refresh list, then tick DB(s) to add.",
+        fg="gray",
+        font=("Arial", 8),
+        wraplength=420,
+        justify=tk.LEFT,
+    ).grid(row=2, column=0, columnspan=2, sticky=tk.W, padx=4)
+    ttk.Label(db2_panel, text="User").grid(row=3, column=0, sticky=tk.W, **pad)
+    ttk.Entry(db2_panel, textvariable=db2_user_var, width=40).grid(row=3, column=1, sticky=tk.EW, **pad)
+    ttk.Label(db2_panel, text="Password").grid(row=4, column=0, sticky=tk.W, **pad)
+    ttk.Entry(db2_panel, textvariable=db2_pw_var, width=40, show="*").grid(row=4, column=1, sticky=tk.EW, **pad)
+    ttk.Label(db2_panel, text="Port").grid(row=5, column=0, sticky=tk.W, **pad)
     port_row = ttk.Frame(db2_panel)
-    port_row.grid(row=4, column=1, sticky=tk.W, **pad)
+    port_row.grid(row=5, column=1, sticky=tk.W, **pad)
     ttk.Entry(port_row, textvariable=db2_port_var, width=8).pack(side=tk.LEFT)
     tk.Label(port_row, text="Leave blank for 50000", fg="gray").pack(side=tk.LEFT, padx=(8, 0))
+
+    _db2_db_names: List[str] = []
+    _db2_db_checked: Dict[str, bool] = {}
+    db2_pick = ttk.LabelFrame(db2_panel, text="Databases on this host", padding=6)
+    db2_filter_var = tk.StringVar()
+    db2_sel_var = tk.StringVar(value="0 selected")
+    db2_filter_row = ttk.Frame(db2_pick)
+    db2_filter_row.pack(fill=tk.X, pady=(0, 4))
+    ttk.Label(db2_filter_row, text="Filter:").pack(side=tk.LEFT)
+    ttk.Entry(db2_filter_row, textvariable=db2_filter_var, width=28).pack(
+        side=tk.LEFT, padx=(6, 0), fill=tk.X, expand=True
+    )
+    db2_list_row = ttk.Frame(db2_pick)
+    db2_list_row.pack(fill=tk.BOTH, expand=True)
+    db2_sb = ttk.Scrollbar(db2_list_row)
+    db2_db_tree = ttk.Treeview(
+        db2_list_row,
+        columns=("check", "database"),
+        show="headings",
+        height=8,
+        yscrollcommand=db2_sb.set,
+    )
+    db2_db_tree.heading("check", text="")
+    db2_db_tree.heading("database", text="Database")
+    db2_db_tree.column("check", width=28, anchor=tk.CENTER, stretch=False)
+    db2_db_tree.column("database", width=280, anchor=tk.W)
+    db2_sb.config(command=db2_db_tree.yview)
+    db2_db_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+    db2_sb.pack(side=tk.RIGHT, fill=tk.Y)
+    ttk.Label(db2_pick, textvariable=db2_sel_var).pack(anchor=tk.W, pady=(4, 0))
+    db2_btn = ttk.Frame(db2_pick)
+    db2_btn.pack(fill=tk.X, pady=(4, 0))
+
+    def _db2_update_sel_label() -> None:
+        n = sum(1 for name in _db2_db_names if _db2_db_checked.get(name))
+        db2_sel_var.set(f"{n} of {len(_db2_db_names)} selected")
+
+    def _db2_rebuild_db_tree() -> None:
+        q = (db2_filter_var.get() or "").strip().lower()
+        for item in db2_db_tree.get_children():
+            db2_db_tree.delete(item)
+        for name in _db2_db_names:
+            if q and q not in name.lower():
+                continue
+            mark = _CHECKED if _db2_db_checked.get(name) else _UNCHECKED
+            db2_db_tree.insert("", tk.END, values=(mark, name))
+        _db2_update_sel_label()
+        canvas.after_idle(lambda: canvas.configure(scrollregion=canvas.bbox("all")))
+
+    def _on_db2_db_tree_click(event: tk.Event) -> Optional[str]:
+        if db2_db_tree.identify_region(event.x, event.y) != "cell":
+            return None
+        item = db2_db_tree.identify_row(event.y)
+        if not item:
+            return None
+        name = (db2_db_tree.set(item, "database") or "").strip()
+        if not name or name not in _db2_db_checked:
+            return None
+        _db2_db_checked[name] = not _db2_db_checked.get(name, False)
+        mark = _CHECKED if _db2_db_checked[name] else _UNCHECKED
+        db2_db_tree.set(item, "check", mark)
+        _db2_update_sel_label()
+        return "break"
+
+    db2_db_tree.bind("<Button-1>", _on_db2_db_tree_click)
+    db2_filter_var.trace_add("write", lambda *_: _db2_rebuild_db_tree())
+
+    def _db2_select_all() -> None:
+        for name in _db2_db_names:
+            _db2_db_checked[name] = True
+        _db2_rebuild_db_tree()
+
+    def _db2_clear_all() -> None:
+        for name in _db2_db_names:
+            _db2_db_checked[name] = False
+        _db2_rebuild_db_tree()
+
+    def _selected_db2_databases() -> List[str]:
+        return [n for n in _db2_db_names if _db2_db_checked.get(n)]
+
+    def _refresh_db2_database_list() -> None:
+        host = host_var.get().strip()
+        catalog = db2_db_var.get().strip()
+        user = db2_user_var.get().strip()
+        pw = db2_pw_var.get()
+        port_text = db2_port_var.get().strip() or "50000"
+        if not host:
+            error_var.set("Enter the DB2 host first.")
+            return
+        if not user or not pw:
+            error_var.set("Enter DB2 user and password.")
+            return
+        if not catalog:
+            error_var.set(
+                "Enter one database you can connect to (not your user id), then Refresh list."
+            )
+            return
+        error_var.set("Loading databases you can access…")
+
+        def run() -> None:
+            err: Optional[str] = None
+            names: List[str] = []
+            try:
+                ssh_user, ssh_password, ssh_port, ssh_key_path = resolve_ssh_credentials_for_db2_row(
+                    {
+                        "src_server": host,
+                        "src_user": user,
+                        "src_password": pw,
+                        "ssh_port": "22",
+                    }
+                )
+                names = list_db2_databases(
+                    host=host,
+                    user=user,
+                    password=pw,
+                    catalog_database=catalog or None,
+                    port=int(port_text),
+                    ssh_user=ssh_user,
+                    ssh_password=ssh_password,
+                    ssh_port=ssh_port,
+                    ssh_key_path=ssh_key_path,
+                    try_ssh_first=True,
+                )
+            except Exception as exc:
+                err = str(exc)
+
+            def done() -> None:
+                if err:
+                    error_var.set(err)
+                    return
+                error_var.set("")
+                keep = set(_selected_db2_databases())
+                _db2_db_names.clear()
+                _db2_db_checked.clear()
+                for name in names:
+                    _db2_db_names.append(name)
+                    _db2_db_checked[name] = name in keep or name.casefold() == catalog.casefold()
+                _db2_rebuild_db_tree()
+
+            dlg.after(0, done)
+
+        threading.Thread(target=run, daemon=True).start()
+
+    ttk.Button(db2_btn, text="Refresh list", width=12, command=_refresh_db2_database_list).pack(
+        side=tk.LEFT
+    )
+    ttk.Button(db2_btn, text="Select all", width=10, command=_db2_select_all).pack(side=tk.LEFT, padx=(6, 0))
+    ttk.Button(db2_btn, text="Clear all", width=10, command=_db2_clear_all).pack(side=tk.LEFT, padx=(6, 0))
+
     ttk.Checkbutton(
         db2_panel,
         text="Include groups in export",
         variable=include_groups_var,
-    ).grid(row=5, column=0, columnspan=2, sticky=tk.W, padx=4, pady=(8, 0))
+    ).grid(row=7, column=0, columnspan=2, sticky=tk.W, padx=4, pady=(8, 0))
     db2_panel.columnconfigure(1, weight=1)
 
     saved_row = ttk.LabelFrame(body, text="My saved databases", padding=8)
@@ -436,25 +619,37 @@ def open_database_users_row_dialog(
         p = str(cfg.get("platform") or "sql").lower()
         platform_var.set("db2" if p == "db2" else "sql")
         label_var.set(str(cfg.get("row_label") or ""))
-        server_var.set(str(cfg.get("src_server") or ""))
-        db_var.set(str(cfg.get("src_db") or ""))
-        host_var.set(str(cfg.get("src_server") or ""))
-        db2_db_var.set(str(cfg.get("src_db") or ""))
-        db2_user_var.set(str(cfg.get("src_user") or ""))
-        db2_pw_var.set(str(cfg.get("src_password") or ""))
-        db2_port_var.set(str(cfg.get("src_port") or ""))
-        user_var.set(str(cfg.get("src_user") or ""))
-        password_var.set(str(cfg.get("src_password") or ""))
-        auth = str(cfg.get("src_auth") or "windows")
+        srv = str(cfg.get("src_server") or cfg.get("server") or "")
+        dbn = str(cfg.get("src_db") or cfg.get("database") or "")
+        server_var.set(srv)
+        db_var.set(dbn)
+        host_var.set(srv)
+        db2_db_var.set(str(cfg.get("catalog_database") or dbn))
+        db2_user_var.set(str(cfg.get("src_user") or cfg.get("user") or ""))
+        db2_pw_var.set(str(cfg.get("src_password") or cfg.get("password") or ""))
+        db2_port_var.set(str(cfg.get("src_port") or cfg.get("port") or ""))
+        user_var.set(str(cfg.get("src_user") or cfg.get("user") or ""))
+        password_var.set(str(cfg.get("src_password") or cfg.get("password") or ""))
+        auth = str(cfg.get("src_auth") or cfg.get("auth") or "windows").strip().lower()
         auth_label_var.set(AUTH_INTERNAL_TO_LABEL.get(auth, AUTH_CHOICES_SQL[0][0]))
         include_groups_var.set(
             str(cfg.get("include_db2_groups", "")).lower() in ("1", "true", "yes")
         )
         _show_panel()
-        if not edit_mode and (cfg.get("src_db") or ""):
-            pre = str(cfg.get("src_db") or "").strip()
-            if pre:
-                db_var.set(pre)
+        if platform_var.get() == "sql":
+            _sql_auth_rows()
+        if not edit_mode and dbn and platform_var.get() == "sql":
+            _sql_db_names.clear()
+            _sql_db_checked.clear()
+            _sql_db_names.append(dbn)
+            _sql_db_checked[dbn] = True
+            _sql_rebuild_db_tree()
+        if not edit_mode and dbn and platform_var.get() == "db2":
+            _db2_db_names.clear()
+            _db2_db_checked.clear()
+            _db2_db_names.append(dbn)
+            _db2_db_checked[dbn] = True
+            _db2_rebuild_db_tree()
 
     def _delete_saved() -> None:
         name = saved_var.get().strip()
@@ -519,9 +714,6 @@ def open_database_users_row_dialog(
             if not host:
                 error_var.set("Enter the DB2 host.")
                 return None
-            if not database:
-                error_var.set("Enter the database name.")
-                return None
             if not user or not pw:
                 error_var.set("Enter DB2 user and password.")
                 return None
@@ -530,20 +722,55 @@ def open_database_users_row_dialog(
             except ValueError:
                 error_var.set("Port must be a number.")
                 return None
-            return [
-                {
-                    "row_label": base_label,
-                    "platform": "db2",
-                    "src_server": host,
-                    "src_db": database,
-                    "src_auth": "sql",
-                    "src_user": user,
-                    "src_password": pw,
-                    "src_db_type": "db2",
-                    "src_port": port,
-                    "include_db2_groups": "yes" if include_groups_var.get() else "no",
-                }
-            ]
+            if edit_mode:
+                if not database:
+                    error_var.set("Enter the database name.")
+                    return None
+                dbs = [database]
+            else:
+                dbs = _selected_db2_databases()
+                if not dbs and database:
+                    dbs = [database]
+                if not dbs:
+                    if not database:
+                        error_var.set(
+                            "Refresh list and tick database(s), or type one database name to add."
+                        )
+                        return None
+                    return [
+                        {
+                            "row_label": base_label or host,
+                            "platform": "db2",
+                            "src_server": host,
+                            "src_db": "",
+                            "catalog_database": database,
+                            "all_databases": "yes",
+                            "src_auth": "sql",
+                            "src_user": user,
+                            "src_password": pw,
+                            "src_db_type": "db2",
+                            "src_port": port,
+                            "include_db2_groups": "yes" if include_groups_var.get() else "no",
+                        }
+                    ]
+            out_db2: List[Dict[str, str]] = []
+            for db_name in dbs:
+                out_db2.append(
+                    {
+                        "row_label": base_label or db_name,
+                        "platform": "db2",
+                        "src_server": host,
+                        "src_db": db_name,
+                        "catalog_database": database,
+                        "src_auth": "sql",
+                        "src_user": user,
+                        "src_password": pw,
+                        "src_db_type": "db2",
+                        "src_port": port,
+                        "include_db2_groups": "yes" if include_groups_var.get() else "no",
+                    }
+                )
+            return out_db2
         base = _sql_connection_ok()
         if not base:
             return None
@@ -558,8 +785,11 @@ def open_database_users_row_dialog(
             return [row]
         dbs = _selected_sql_databases()
         if not dbs:
-            error_var.set("Click Refresh list, then tick at least one database.")
-            return None
+            row = dict(base)
+            row["row_label"] = base_label or base["src_server"]
+            row["src_db"] = ""
+            row["all_databases"] = "yes"
+            return [row]
         out: List[Dict[str, str]] = []
         for db_name in dbs:
             row = dict(base)
@@ -646,6 +876,10 @@ def open_database_users_row_dialog(
         db2_panel.pack_forget()
         if plat == "db2":
             db2_panel.pack(fill=tk.X)
+            if edit_mode:
+                db2_pick.grid_remove()
+            else:
+                db2_pick.grid(row=6, column=0, columnspan=2, sticky=tk.EW, pady=(8, 0))
         else:
             sql_panel.pack(fill=tk.X)
             server_hint.config(
@@ -674,6 +908,61 @@ def open_database_users_row_dialog(
     host_combo.configure(postcommand=_refresh_server_combo_values)
     _show_panel()
     _refresh_saved_list()
+    def _refresh_saved_connection_names() -> None:
+        saved_conn_combo["values"] = get_server_display_names()
+
+    def _apply_saved_connection(_event=None) -> None:
+        name = saved_conn_var.get().strip()
+        if not name:
+            return
+        cfg = get_server_config(name)
+        if not cfg:
+            return
+        error_var.set("")
+        db_type = str(cfg.get("db_type") or "sqlserver").strip().lower()
+        label_var.set(str(cfg.get("display_name") or cfg.get("server") or ""))
+        if db_type == "db2":
+            platform_var.set("db2")
+            host = str(cfg.get("server") or "")
+            host_var.set(host)
+            server_var.set(host)
+            db2_user_var.set(str(cfg.get("user") or ""))
+            db2_pw_var.set(str(cfg.get("password") or ""))
+            db2_port_var.set(str(cfg.get("port") or "50000"))
+            database = str(cfg.get("database") or "")
+            db2_db_var.set(database)
+            db_var.set(database)
+            saved_conn_var.set(str(cfg.get("display_name") or ""))
+            _show_panel()
+            if not edit_mode and database:
+                _refresh_db2_database_list()
+            return
+        platform_var.set("sql")
+        server = str(cfg.get("server") or "")
+        server_var.set(server)
+        db_var.set(str(cfg.get("database") or ""))
+        user_var.set(str(cfg.get("user") or ""))
+        password_var.set(str(cfg.get("password") or ""))
+        auth = str(cfg.get("auth") or "entra_mfa")
+        auth_label_var.set(AUTH_INTERNAL_TO_LABEL.get(auth, AUTH_CHOICES_SQL[0][0]))
+        _show_panel()
+        if not edit_mode and server:
+            _refresh_sql_database_list()
+
+    saved_conn_btns = ttk.Frame(saved_conn_row)
+    saved_conn_btns.pack(side=tk.LEFT, padx=(8, 0))
+    ttk.Button(saved_conn_btns, text="Load", width=8, command=_apply_saved_connection).pack(
+        side=tk.LEFT, padx=2
+    )
+    saved_conn_combo.bind("<<ComboboxSelected>>", _apply_saved_connection)
+    _refresh_saved_connection_names()
+
+    if not edit_mode and platform_init == "db2" and (initial.get("src_db") or ""):
+        pre = str(initial.get("src_db") or "").strip()
+        if pre:
+            _db2_db_names.append(pre)
+            _db2_db_checked[pre] = True
+            _db2_rebuild_db_tree()
     if not edit_mode and platform_init != "db2" and (initial.get("src_db") or ""):
         pre = str(initial.get("src_db") or "").strip()
         if pre:

@@ -1037,6 +1037,7 @@ def _migrate_one_table(
     cancel_event: Optional[threading.Event],
     lg: logging.Logger,
     row_hint: int,
+    dest_table: Optional[str] = None,
 ) -> TableResult:
     t0 = time.monotonic()
     if cancel_event and cancel_event.is_set():
@@ -1051,6 +1052,7 @@ def _migrate_one_table(
     fetch_size = int(cfg.get("jdbc_fetch_size") or DEFAULT_JDBC_FETCH)
 
     schema, name = _split_fqn(table)
+    dest_fqn = (dest_table or table).strip()
     conn = connect_db2(src_role, lg)
     try:
         cur = conn.cursor()
@@ -1064,16 +1066,16 @@ def _migrate_one_table(
         ensure_dest_table_from_db2(
             dest_role,
             db2_cols,
-            table,
+            dest_fqn,
             truncate_if_exists=truncate_dest,
             log=log,
             logger=lg,
         )
     else:
-        if not list_dest_columns(dest_role, table, logger=lg):
-            raise RuntimeError(f"Dest table missing: {table} (enable Create missing)")
+        if not list_dest_columns(dest_role, dest_fqn, logger=lg):
+            raise RuntimeError(f"Dest table missing: {dest_fqn} (enable Create missing)")
 
-    dest_cols = list_dest_columns(dest_role, table, logger=lg)
+    dest_cols = list_dest_columns(dest_role, dest_fqn, logger=lg)
     by_lower = {c["name"].lower(): c for c in dest_cols}
     write_order: List[str] = []
     for c in db2_cols:
@@ -1145,7 +1147,7 @@ def _migrate_one_table(
     write_bcp_format_file(fmt, dest_cols=dest_cols, write_order=write_order)
 
     if rows == 0:
-        dest_n = count_rows(dest_role, table, logger=lg) if verify else 0
+        dest_n = count_rows(dest_role, dest_fqn, logger=lg) if verify else 0
         if not keep_files:
             pipe.unlink(missing_ok=True)
             fmt.unlink(missing_ok=True)
@@ -1161,13 +1163,13 @@ def _migrate_one_table(
     bcp_in_pipe_file(
         bcp_exe=bcp_exe,
         dest_role=dest_role,
-        table=table,
+        table=dest_fqn,
         data_file=pipe,
         format_file=fmt,
         batch_size=batch_size,
         log=log,
     )
-    dest_n = count_rows(dest_role, table, logger=lg) if verify else rows
+    dest_n = count_rows(dest_role, dest_fqn, logger=lg) if verify else rows
     ok = (dest_n == rows) if verify else True
     if ok:
         msg = f"{used}: imported {rows:,} rows"

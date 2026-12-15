@@ -315,7 +315,12 @@ class MydumperTab:
         prefix = "src" if source else "dest"
         server = (row.get("server") or "").strip().split(",")[0]
         getattr(self, f"{prefix}_server_var").set(server)
-        getattr(self, f"{prefix}_user_var").set((row.get("user") or "").strip())
+        auth = (row.get("auth") or ("sql" if source else "entra_mfa")).strip().lower()
+        user = (row.get("user") or "").strip()
+        if auth in ("entra_mfa", "azure_cli", "device_code") and row.get("entra_user"):
+            user = str(row.get("entra_user")).strip()
+        getattr(self, f"{prefix}_user_var").set(user)
+        getattr(self, f"{prefix}_auth_var").set(auth)
         getattr(self, f"{prefix}_password_var").set(row.get("password") or "")
         getattr(self, f"{prefix}_db_var").set((row.get("database") or "").strip())
         port = (row.get("port") or "").strip()
@@ -579,6 +584,31 @@ class MydumperTab:
         self._cancel.set()
         self.phase_var.set("Cancelling…")
 
+    def _sync_target_to_shared_connection(self, target) -> None:
+        """Other tabs use shared vars — keep them aligned after a working mydumper target."""
+        try:
+            from gui.utils.mysql_connection import resolve_mysql_entra_upn, MYSQL_ENTRA_AUTHS
+        except ImportError:
+            from azure_migration_tool.gui.utils.mysql_connection import (
+                resolve_mysql_entra_upn,
+                MYSQL_ENTRA_AUTHS,
+            )
+        auth = (target.auth or "entra_mfa").strip().lower()
+        user = (target.user or "").strip()
+        if auth in MYSQL_ENTRA_AUTHS:
+            try:
+                user = resolve_mysql_entra_upn(user)
+                self.dest_user_var.set(user)
+            except ValueError:
+                pass
+        mw = self.main_window
+        mw.shared_dest_server.set((target.host or "").strip())
+        mw.shared_dest_db.set((target.database or "").strip())
+        mw.shared_dest_auth.set(auth)
+        mw.shared_dest_user.set(user)
+        mw.shared_dest_db_type.set("mysql")
+        mw.shared_dest_port.set(str(target.port))
+
     def _run_full(self) -> None:
         err = self._validate_source() or self._validate_target()
         if err:
@@ -588,6 +618,7 @@ class MydumperTab:
             return
         source = self._source_endpoint()
         target = self._target_endpoint()
+        self._sync_target_to_shared_connection(target)
         if not messagebox.askyesno(
             "Confirm migration",
             "Data will be copied using these connections:\n\n"

@@ -1,0 +1,34 @@
+{
+  "playbook_id": "agent-migration-validate",
+  "name": "Agent — migrate then schema + data validation",
+  "description": "Validate job, run backup→blob→restore with post-restore checks; logs under worker_jobs/<job_id>/.",
+  "variables": {
+    "job_json": {}
+  },
+  "steps": [
+    {
+      "id": "validate",
+      "tool": "validate_job_json",
+      "args": { "job_json": "{{vars.job_json}}" },
+      "save_as": "validated"
+    },
+    {
+      "id": "run",
+      "tool": "run_bulk_job_json",
+      "args": { "job_json": "{{steps.validated.effective_job}}" },
+      "save_as": "run"
+    },
+    {
+      "id": "schema",
+      "tool": "run_schema_validation",
+      "args": { "result_path": "{{steps.run.result_path}}" },
+      "optional": true
+    },
+    {
+      "id": "data",
+      "tool": "run_data_validation",
+      "args": { "result_path": "{{steps.run.result_path}}" },
+      "optional": true
+    }
+  ]
+}

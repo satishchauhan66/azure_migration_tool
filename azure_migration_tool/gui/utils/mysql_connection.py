@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -22,6 +23,120 @@ def _is_azure_mysql_host(host: str) -> bool:
     return "mysql.database.azure.com" in (host or "").strip().lower()
 
 
+def _looks_like_windows_sam_name(name: str) -> bool:
+    """True for short local ids (e.g. chauhs); false for Entra group / AAD principal names."""
+    n = (name or "").strip()
+    if not n or "@" in n:
+        return False
+    if "\\" in n:
+        return True
+    if "-" in n or "_" in n or "." in n:
+        return False
+    if len(n) > 20:
+        return False
+    return bool(re.fullmatch(r"[A-Za-z0-9]+", n))
+
+
+def resolve_mysql_entra_login_name(
+    user: str,
+    host: str = "",
+    *,
+    sql_admin_user: str = "",
+    sql_admin_password: str = "",
+    port: int = 3306,
+) -> str:
+    """Resolve Entra MySQL login; uses Azure / mysql.user discovery when ``host`` is Azure MySQL."""
+    if (host or "").strip() and _is_azure_mysql_host(host):
+        try:
+            from gui.utils.azure_mysql_entra_discovery import pick_mysql_entra_login_name
+        except ImportError:
+            from azure_migration_tool.gui.utils.azure_mysql_entra_discovery import (
+                pick_mysql_entra_login_name,
+            )
+        return pick_mysql_entra_login_name(
+            user,
+            host,
+            sql_admin_user=sql_admin_user,
+            sql_admin_password=sql_admin_password,
+            port=port,
+        )
+    u = (user or "").strip()
+    if "@" in u:
+        return u
+    if u and not _looks_like_windows_sam_name(u):
+        return u
+    cli_user = ""
+    try:
+        try:
+            from src.utils.azcopy_utils import get_azure_cli_account
+        except ImportError:
+            from azure_migration_tool.src.utils.azcopy_utils import get_azure_cli_account
+
+        cli_user = (get_azure_cli_account().get("user") or "").strip()
+    except Exception:
+        cli_user = ""
+    if "@" in cli_user:
+        return cli_user
+    if u:
+        raise ValueError(
+            f"Microsoft Entra sign-in for MySQL requires your work email (UPN), not '{u}'. "
+            "Enter your email in the User/Email field, or run 'az login' first."
+        )
+    raise ValueError(
+        "Microsoft Entra sign-in for MySQL requires your work email (UPN), Entra group "
+        "name configured on the server, or run 'az login' first."
+    )
+
+
+def resolve_mysql_entra_upn(user: str, host: str = "", **kwargs) -> str:
+    """Backward-compatible alias for :func:`resolve_mysql_entra_login_name`."""
+    return resolve_mysql_entra_login_name(user, host, **kwargs)
+
+
+def materialize_mysql_gui_credentials(
+    host: str,
+    *,
+    user: str,
+    password: Optional[str],
+    auth: str,
+    use_ssl: bool,
+    log: Optional[Any] = None,
+    port: int = 3306,
+    sql_admin_user: str = "",
+    sql_admin_password: str = "",
+) -> tuple[str, str, bool, str]:
+    """
+    Same Entra resolution as mydumper migration (UPN + token password + SSL).
+    Returns (user, password, use_ssl, connector_auth) where connector_auth is ``sql``
+    when the password is an Entra access token.
+    """
+    auth_l = (auth or "sql").strip().lower()
+    ssl = bool(use_ssl) or _is_azure_mysql_host(host)
+    if auth_l not in MYSQL_ENTRA_AUTHS:
+        return ((user or "").strip(), password or "", ssl, auth_l)
+    sql_user = (sql_admin_user or "").strip()
+    sql_pw = sql_admin_password or ""
+    if not sql_user and (user or "").strip().lower() == "mysqladmin" and password:
+        sql_user = (user or "").strip()
+        sql_pw = password or ""
+    login_name = resolve_mysql_entra_login_name(
+        user or "",
+        host,
+        sql_admin_user=sql_user,
+        sql_admin_password=sql_pw,
+        port=int(port),
+    )
+    try:
+        from azure_token_cache import get_mysql_aad_access_token
+    except ImportError:
+        from azure_migration_tool.azure_token_cache import get_mysql_aad_access_token
+
+    # Broker / device code login hint: UPN when present, else still acquire token (e.g. az cli).
+    token_hint = login_name if "@" in login_name else ""
+    token = get_mysql_aad_access_token(auth_l, token_hint or login_name, log=log)
+    return login_name, token, True, "sql"
+
+
 def resolve_mysql_login(
     host: str,
     *,
@@ -31,20 +146,15 @@ def resolve_mysql_login(
     use_ssl: bool,
 ) -> tuple[str, str, bool]:
     """Return (user, password, use_ssl) for connectors and mysql CLI defaults."""
-    auth_l = (auth or "sql").strip().lower()
-    if auth_l in MYSQL_ENTRA_AUTHS:
-        try:
-            from azure_token_cache import get_mysql_aad_access_token
-        except ImportError:
-            from azure_migration_tool.azure_token_cache import get_mysql_aad_access_token
-
-        return (
-            (user or "").strip(),
-            get_mysql_aad_access_token(auth_l, user or ""),
-            True,
-        )
-    ssl = bool(use_ssl) or _is_azure_mysql_host(host)
-    return ((user or "").strip(), password or "", ssl)
+    login_user, login_password, need_ssl, _connector_auth = materialize_mysql_gui_credentials(
+        host,
+        user=user,
+        password=password,
+        auth=auth,
+        use_ssl=use_ssl,
+        port=3306,
+    )
+    return login_user, login_password, need_ssl
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _MARIADB_VERSION_DIR = "mariadb-10.11.10-winx64"
@@ -235,6 +345,18 @@ def connect_to_mysql_mariadb(
     """
     log = logger_obj or logger
     errors: List[str] = []
+    auth_l = (auth or "sql").strip().lower()
+    entra = auth_l in MYSQL_ENTRA_AUTHS
+    _log_fn = log.info if hasattr(log, "info") else (log if callable(log) else None)
+    user, password, use_ssl, connector_auth = materialize_mysql_gui_credentials(
+        host,
+        user=user,
+        password=password,
+        auth=auth,
+        use_ssl=use_ssl,
+        log=_log_fn,
+        port=port,
+    )
 
     if not _has_mariadb_connector() and not _has_pymysql():
         try:
@@ -247,8 +369,6 @@ def connect_to_mysql_mariadb(
                 "Run: python -m pip install mariadb pymysql"
             ) from install_err
 
-    auth_l = (auth or "sql").strip().lower()
-    entra = auth_l in MYSQL_ENTRA_AUTHS
     drivers = ("pymysql", "mariadb") if entra else ("mariadb", "pymysql")
 
     for driver in drivers:
@@ -263,7 +383,7 @@ def connect_to_mysql_mariadb(
                     database=database,
                     user=user,
                     password=password or "",
-                    auth=auth,
+                    auth=connector_auth,
                     timeout=timeout,
                     use_ssl=use_ssl,
                 )
@@ -293,7 +413,7 @@ def connect_to_mysql_mariadb(
                 password=password or "",
                 timeout=timeout,
                 use_ssl=use_ssl,
-                auth=auth,
+                auth=connector_auth,
             )
             if log:
                 log.info("Connected to MySQL/MariaDB via pymysql (%s:%s)", host, port)
@@ -301,7 +421,15 @@ def connect_to_mysql_mariadb(
         except Exception as e:
             errors.append(f"pymysql: {e}")
 
-    raise RuntimeError("Failed to connect to MySQL/MariaDB.\n" + "\n".join(errors))
+    detail = "\n".join(errors)
+    extra = ""
+    if entra and "access denied" in detail.lower():
+        extra = (
+            "\n\nFor Microsoft Entra (MFA), the Email (UPN) field must be your work email "
+            "(for example you@company.com), the same identity configured on the Azure MySQL server. "
+            "A Windows short name is not a valid MySQL user for Entra sign-in."
+        )
+    raise RuntimeError("Failed to connect to MySQL/MariaDB.\n" + detail + extra)
 
 
 def list_mysql_databases(

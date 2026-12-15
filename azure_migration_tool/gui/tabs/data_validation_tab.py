@@ -20,7 +20,13 @@ sys.path.insert(0, str(parent_dir))
 
 from gui.utils.excel_utils import read_excel_file, create_sample_excel
 from gui.utils.database_utils import connect_with_msal_cache, connect_to_any_database
-from gui.utils.db_types import is_mysql_db_type, is_sqlserver_db_type, default_port_for_db_type, mysql_table_ref
+from gui.utils.db_types import (
+    is_db2_db_type,
+    is_mysql_db_type,
+    is_sqlserver_db_type,
+    default_port_for_db_type,
+    mysql_table_ref,
+)
 from gui.utils.db2_schema import fetch_tables_generic
 from gui.utils.canvas_mousewheel import bind_canvas_vertical_scroll
 from gui.utils.schema_remap import physical_dest_schema_table, resolve_src_dest_table
@@ -54,6 +60,7 @@ try:
         format_mysql_table_dependencies_report,
         run_mysql_table_remigration,
     )
+    from src.migration.db2_jdbc_remigration import run_db2_table_remigration
 except ImportError:
     from azure_migration_tool.src.migration.mydumper_migration import (
         MysqlEndpoint,
@@ -61,6 +68,7 @@ except ImportError:
         format_mysql_table_dependencies_report,
         run_mysql_table_remigration,
     )
+    from azure_migration_tool.src.migration.db2_jdbc_remigration import run_db2_table_remigration
 
 # Import log console for streaming logs
 try:
@@ -2876,10 +2884,15 @@ After installation, restart this application.
             "dest_port": self.dest_port_var.get(),
         }
 
-    def _mysql_remigration_ready(self, info: dict) -> bool:
-        return is_mysql_db_type(info.get("src_db_type", "")) and is_mysql_db_type(
-            info.get("dest_db_type", "")
-        )
+    def _table_remigration_mode(self, info: dict) -> Optional[str]:
+        """Return 'mysql' or 'db2' when re-migrate is supported, else None."""
+        src_t = info.get("src_db_type", "")
+        dest_t = info.get("dest_db_type", "")
+        if is_mysql_db_type(src_t) and is_mysql_db_type(dest_t):
+            return "mysql"
+        if is_db2_db_type(src_t) and is_sqlserver_db_type(dest_t):
+            return "db2"
+        return None
 
     def _mysql_endpoint_from_validation_info(self, info: dict, *, role: str) -> MysqlEndpoint:
         p = "src_" if role == "src" else "dest_"
@@ -2918,10 +2931,11 @@ After installation, restart this application.
         if not self._result_needs_remigration(result):
             return
         info = self._validation_connection_info(result_key)
-        if not self._mysql_remigration_ready(info):
+        mode = self._table_remigration_mode(info)
+        if not mode:
             tk.Label(
                 parent,
-                text="Re-migrate: requires MySQL/MariaDB on source and destination.",
+                text="Re-migrate: MySQL/MariaDB both sides, or DB2 source with SQL Server/Azure SQL destination.",
                 font=("Arial", 8),
                 fg="gray",
                 wraplength=480,
@@ -2932,9 +2946,14 @@ After installation, restart this application.
             text="Re-migrate this table",
             command=lambda rk=result_key, r=result: self._remigrate_table(rk, r),
         ).pack(anchor=tk.W, pady=(4, 0))
+        hint = (
+            "Or double-click the row in the grid. Truncates dest, disables FKs/triggers, reloads via JDBC insert."
+            if mode == "db2"
+            else "Or double-click the row in the grid. Replaces table data from source (mysqldump)."
+        )
         tk.Label(
             parent,
-            text="Or double-click the row in the grid. Replaces table data from source (mysqldump).",
+            text=hint,
             font=("Arial", 8),
             fg="gray",
             wraplength=480,
@@ -2954,26 +2973,53 @@ After installation, restart this application.
         if not result or not self._result_needs_remigration(result):
             return
         info = self._validation_connection_info(result_key)
-        if not self._mysql_remigration_ready(info):
+        if not self._table_remigration_mode(info):
             return
         self._remigrate_table(result_key, result)
+
+    def _db2_remigration_cfg(self, info: dict, schema: str) -> dict:
+        src_db_type_l = (info.get("src_db_type") or "db2").strip().lower()
+        return {
+            "src_server": info.get("src_server"),
+            "src_db": info.get("src_db"),
+            "src_user": info.get("src_user") or "",
+            "src_password": info.get("src_password") or "",
+            "src_port": int(info.get("src_port") or default_port_for_db_type(src_db_type_l)),
+            "src_schema": (schema or "").strip(),
+            "dest_server": info.get("dest_server"),
+            "dest_db": info.get("dest_db"),
+            "dest_auth": info.get("dest_auth") or "windows",
+            "dest_user": info.get("dest_user") or "",
+            "dest_password": info.get("dest_password") or "",
+            "truncate_dest": True,
+            "create_missing": False,
+            "verify_after_copy": True,
+            "keep_bcp_files": False,
+            "batch_size": 50000,
+            "jdbc_max_rows": 2_000_000,
+            "jdbc_fetch_size": 50_000,
+            "prefer_export_when_unknown": True,
+        }
 
     def _remigrate_table(self, result_key: str, result: dict) -> None:
         table_spec = (result.get("table") or "").strip()
         if not table_spec:
             return
         info = self._validation_connection_info(result_key)
-        if not self._mysql_remigration_ready(info):
+        mode = self._table_remigration_mode(info)
+        if not mode:
             messagebox.showwarning(
                 "Re-migrate table",
-                "Table re-migrate is only supported for MySQL/MariaDB source and destination.",
+                "Re-migrate supports MySQL/MariaDB (both sides) or DB2 source with "
+                "SQL Server / Azure SQL destination.",
             )
             return
-        src_db_type_l = (info.get("src_db_type") or "mysql").strip().lower()
+        src_db_type_l = (info.get("src_db_type") or "").strip().lower()
+        src_is_db2 = mode == "db2"
         try:
             schema, name, dest_schema, dest_name = self._resolve_src_dest_table(
                 table_spec,
-                src_is_db2=False,
+                src_is_db2=src_is_db2,
                 src_db_type=src_db_type_l,
                 default_src_schema=(self.src_schema_var.get() or "").strip(),
             )
@@ -2982,25 +3028,37 @@ After installation, restart this application.
             return
         src_qualified = f"{schema}.{name}"
         dest_qualified = f"{dest_schema}.{dest_name}"
-        dep_text = ""
-        try:
-            source = self._mysql_endpoint_from_validation_info(info, role="src")
-            target = self._mysql_endpoint_from_validation_info(info, role="dest")
-            dep_text = format_mysql_table_dependencies_report(
-                analyze_mysql_table_dependencies(source, name, schema=schema),
-                analyze_mysql_table_dependencies(target, dest_name, schema=dest_schema),
+
+        if mode == "mysql":
+            dep_text = ""
+            try:
+                source = self._mysql_endpoint_from_validation_info(info, role="src")
+                target = self._mysql_endpoint_from_validation_info(info, role="dest")
+                dep_text = format_mysql_table_dependencies_report(
+                    analyze_mysql_table_dependencies(source, name, schema=schema),
+                    analyze_mysql_table_dependencies(target, dest_name, schema=dest_schema),
+                )
+            except Exception as e:
+                dep_text = f"(Dependency analysis failed: {e})"
+            confirm = messagebox.askyesno(
+                "Re-migrate table",
+                f"Dump `{src_qualified}` from\n  {info.get('src_server')} / {info.get('src_db')}\n"
+                f"and load into `{dest_qualified}` on\n  {info.get('dest_server')} / {info.get('dest_db')}\n\n"
+                "This replaces data for that table on the target (DROP in dump).\n\n"
+                f"Foreign key dependencies:\n{dep_text}\n\n"
+                "Restore will temporarily disable FOREIGN_KEY_CHECKS on target. Continue?",
             )
-        except Exception as e:
-            dep_text = f"(Dependency analysis failed: {e})"
-        if not messagebox.askyesno(
-            "Re-migrate table",
-            f"Dump `{src_qualified}` from\n  {info.get('src_server')} / {info.get('src_db')}\n"
-            f"and load into `{dest_qualified}` on\n  {info.get('dest_server')} / {info.get('dest_db')}\n\n"
-            "This replaces data for that table on the target (DROP in dump).\n\n"
-            f"Foreign key dependencies:\n{dep_text}\n\n"
-            "Restore will temporarily disable FOREIGN_KEY_CHECKS on target. Continue?",
-        ):
+        else:
+            confirm = messagebox.askyesno(
+                "Re-migrate table",
+                f"Extract `{src_qualified}` from DB2\n  {info.get('src_server')} / {info.get('src_db')}\n"
+                f"and insert into `{dest_qualified}` on\n  {info.get('dest_server')} / {info.get('dest_db')}\n\n"
+                "This disables FKs/triggers on the destination table, truncates it, "
+                "reloads all rows from DB2 (JDBC), then re-enables constraints. Continue?",
+            )
+        if not confirm:
             return
+
         work_dir = Path.home() / "AzureMigrationTool" / "validation_remigrate"
         self._remigrate_busy = True
         self._log(f"Re-migrating `{src_qualified}` -> `{dest_qualified}`…")
@@ -3020,26 +3078,42 @@ After installation, restart this application.
         remigrate_schema = schema
         remigrate_dest_schema = dest_schema
         remigrate_dest_name = dest_name
+        row_hint = 0
+        try:
+            row_hint = int(result.get("src_count") or 0)
+        except (TypeError, ValueError):
+            row_hint = 0
 
         def work() -> None:
             try:
-                source = self._mysql_endpoint_from_validation_info(info, role="src")
-                target = self._mysql_endpoint_from_validation_info(info, role="dest")
-
                 def log(msg: str) -> None:
                     self._log(msg)
 
-                run_mysql_table_remigration(
-                    source,
-                    target,
-                    name,
-                    work_dir,
-                    log,
-                    source_schema=remigrate_schema,
-                    dest_schema=remigrate_dest_schema,
-                    dest_table=remigrate_dest_name,
-                    progress_callback=progress_cb,
-                )
+                if mode == "mysql":
+                    source = self._mysql_endpoint_from_validation_info(info, role="src")
+                    target = self._mysql_endpoint_from_validation_info(info, role="dest")
+                    run_mysql_table_remigration(
+                        source,
+                        target,
+                        name,
+                        work_dir,
+                        log,
+                        source_schema=remigrate_schema,
+                        dest_schema=remigrate_dest_schema,
+                        dest_table=remigrate_dest_name,
+                        progress_callback=progress_cb,
+                    )
+                else:
+                    cfg = self._db2_remigration_cfg(info, remigrate_schema)
+                    run_db2_table_remigration(
+                        cfg,
+                        src_qualified,
+                        work_dir,
+                        log,
+                        dest_table=dest_qualified,
+                        row_hint=row_hint,
+                        progress_callback=progress_cb,
+                    )
                 self._refresh_validation_counts_after_remigrate(result_key, result, info)
                 self.frame.after(
                     0,

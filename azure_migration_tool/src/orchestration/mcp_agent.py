@@ -677,6 +677,8 @@ def run_local_agent_workflow(
     export_brief: bool = False,
     resume_from_result_path: str = "",
     allow_drop_existing: bool = False,
+    schema_validation: bool = True,
+    data_validation: bool = True,
     run_job: Callable[[Dict[str, Any]], Dict[str, Any]],
 ) -> Dict[str, Any]:
     """
@@ -731,7 +733,13 @@ def run_local_agent_workflow(
         raw = {
             "job_id": f"local-agent-{database[:24]}-{uuid.uuid4().hex[:8]}",
             "environment": env,
-            "steps": {"backup": True, "upload": True, "restore": True},
+            "steps": {
+                "backup": True,
+                "upload": True,
+                "restore": True,
+                "schema_validation": bool(schema_validation),
+                "data_validation": bool(data_validation),
+            },
             "source": {
                 "server": source_server.strip(),
                 "auth": "windows",

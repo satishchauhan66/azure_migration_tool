@@ -914,6 +914,21 @@ def run_bulk_local_backup_blob_restore_job(
     Steps are controlled by job["steps"] or skip_backup / skip_upload / skip_restore flags.
     """
     log = log or _default_log
+    try:
+        from .agent_run_tree import (
+            ensure_agent_run_tree,
+            make_tree_logging_log,
+            write_run_tree_manifest,
+        )
+    except ImportError:
+        from azure_migration_tool.src.orchestration.agent_run_tree import (
+            ensure_agent_run_tree,
+            make_tree_logging_log,
+            write_run_tree_manifest,
+        )
+    tree_root = ensure_agent_run_tree(job)
+    log = make_tree_logging_log(log, tree_root / "logs" / "pipeline.log")
+    write_run_tree_manifest(tree_root, job_id=(job.get("job_id") or "").strip())
     if "_effective" not in job:
         try:
             from .job_defaults import prepare_job_with_defaults
@@ -1110,6 +1125,33 @@ def run_bulk_local_backup_blob_restore_job(
         result["errors"].append(f"{type(exc).__name__}: {exc}")
         log(f"Job failed: {exc}")
 
+    try:
+        from .agent_validation import run_post_migration_validations, validation_flags_from_job
+    except ImportError:
+        from azure_migration_tool.src.orchestration.agent_validation import (
+            run_post_migration_validations,
+            validation_flags_from_job,
+        )
+    do_schema, do_data = validation_flags_from_job(job)
+    if (do_schema or do_data) and result.get("status") in (
+        "success",
+        "completed_with_errors",
+    ):
+        log("Running post-restore validation checks…")
+        try:
+            run_post_migration_validations(
+                job,
+                result,
+                tree_root=tree_root,
+                log=log,
+                progress=progress_callback,
+            )
+        except Exception as exc:
+            log(f"Validation step failed: {exc}")
+            result.setdefault("errors", []).append(f"validation: {exc}")
+
+    result["run_tree_path"] = str(tree_root)
+    result["validation_tree"] = str(tree_root)
     result["ended_utc"] = datetime.now(timezone.utc).isoformat()
     result["environment"] = job.get("environment") or ""
     result["source_server"] = server

@@ -167,6 +167,35 @@ def main() -> int:
     val_p.add_argument("--job", required=True, help="Path to job JSON")
     val_p.set_defaults(func=cmd_validate)
 
+    def cmd_scheduled_run(ns: argparse.Namespace) -> int:
+        try:
+            from azure_migration_tool.gui.utils.scheduled_migration import run_scheduled_migration
+        except ImportError:
+            from gui.utils.scheduled_migration import run_scheduled_migration
+        return int(
+            run_scheduled_migration(
+                trigger=(ns.trigger or "manual"),
+                schedule_id=(getattr(ns, "schedule_id", None) or ""),
+            )
+        )
+
+    sched_p = sub.add_parser(
+        "scheduled-run",
+        help="Run configured daily prerequisite remigrations (Windows Task Scheduler)",
+    )
+    sched_p.add_argument(
+        "--trigger",
+        default="manual",
+        choices=("manual", "hourly", "daily", "weekly", "logon"),
+        help="How this run was started",
+    )
+    sched_p.add_argument(
+        "--schedule-id",
+        default="",
+        help="Run only the row with this schedule_id (per-row Windows task)",
+    )
+    sched_p.set_defaults(func=cmd_scheduled_run)
+
     args = parser.parse_args()
     return int(args.func(args))
 

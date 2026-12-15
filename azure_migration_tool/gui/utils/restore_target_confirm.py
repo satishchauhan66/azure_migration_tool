@@ -12,6 +12,32 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 logger = logging.getLogger(__name__)
 
 
+def _normalize_typed_db_name(text: str) -> str:
+    """Strip whitespace and optional SQL-style brackets for confirm typing."""
+    s = (text or "").strip()
+    if len(s) >= 2 and s.startswith("[") and s.endswith("]"):
+        s = s[1:-1].strip()
+    return s
+
+
+def _confirm_db_name_matches(typed: str, expected: str) -> bool:
+    """Exact or case-insensitive match (SQL Server database names)."""
+    t = _normalize_typed_db_name(typed)
+    e = _normalize_typed_db_name(expected)
+    if not e:
+        return False
+    return t == e or t.casefold() == e.casefold()
+
+
+def _typed_db_name_set(raw: str) -> Set[str]:
+    out: Set[str] = set()
+    for line in (raw or "").splitlines():
+        name = _normalize_typed_db_name(line)
+        if name:
+            out.add(name.casefold())
+    return out
+
+
 def _compact_err(msg: str, max_len: int = 1200) -> str:
     try:
         from gui.tabs.backup_restore_tab import _compact_dialog_error
@@ -106,7 +132,7 @@ def prompt_typed_replace_existing_db(
         db0 = names[0]
         tk.Label(
             dlg,
-            text=f'Type this line exactly to confirm drop and restore:\n"{db0}"',
+            text=f'Type the database name exactly to confirm drop and restore:\n"{db0}"',
             font=("Segoe UI", 9, "bold"),
         ).pack(anchor=tk.W, padx=14, pady=(0, 4))
         ent = ttk.Entry(dlg, textvariable=confirm_var, width=56)
@@ -115,7 +141,7 @@ def prompt_typed_replace_existing_db(
     else:
         tk.Label(
             dlg,
-            text="Type each line above on its own line (exact text, any order):",
+            text="Type each database name on its own line (same names as above, any order):",
             font=("Segoe UI", 9, "bold"),
         ).pack(anchor=tk.W, padx=14, pady=(0, 4))
         txt = scrolledtext.ScrolledText(dlg, height=8, width=64, wrap=tk.WORD)
@@ -135,22 +161,33 @@ def prompt_typed_replace_existing_db(
 
     def _confirm() -> None:
         if len(rows) == 1:
-            typed = (confirm_var.get() or "").strip()
-            if typed != names[0]:
+            typed = confirm_var.get() or ""
+            if not _confirm_db_name_matches(typed, names[0]):
                 messagebox.showerror(
                     "Confirmation failed",
-                    f'Name does not match "{names[0]}". Migration not started.',
+                    f'Name does not match "{names[0]}". Migration not started.\n\n'
+                    "Type only the database name (not the server). Brackets are optional.",
                     parent=dlg,
                 )
                 return
         else:
             raw = txt.get("1.0", tk.END)
-            got = {line.strip() for line in raw.splitlines() if line.strip()}
-            want = set(names)
+            got = _typed_db_name_set(raw)
+            want = {n.casefold() for n in names}
             if got != want:
+                missing = {names[i] for i, n in enumerate(names) if n.casefold() not in got}
+                extra_cf = got - want
+                parts = [
+                    "Database names did not match. Migration not started.",
+                    "Type only database names (one per line), not server names.",
+                ]
+                if missing:
+                    parts.append("Missing: " + ", ".join(sorted(missing)))
+                if extra_cf:
+                    parts.append("Unexpected line(s) — check spelling.")
                 messagebox.showerror(
                     "Confirmation failed",
-                    "Database names did not match. Migration not started.",
+                    "\n".join(parts),
                     parent=dlg,
                 )
                 return
@@ -245,8 +282,7 @@ def confirm_existing_targets_for_jobs(
         if key in seen_key:
             continue
         seen_key.add(key)
-        label = f"[{db}] on {server}" if server else f"[{db}]"
-        display_rows.append((label, st))
+        display_rows.append((db, st))
 
     n_jobs = len({jid for jid, _db, _st in all_hits})
     suffix = (

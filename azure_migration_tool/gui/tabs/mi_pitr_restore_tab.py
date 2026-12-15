@@ -25,9 +25,14 @@ except ImportError:
     from azure_migration_tool.gui.widgets.searchable_picker import SearchablePicker as _ArmPicker
 
 try:
+    from src.azure_mgmt.mi_managed_database_copy import run_managed_database_copy
     from src.azure_mgmt.mi_pitr_restore import (
         delete_managed_database,
+        get_managed_instance_fqdn,
         get_managed_instance_location,
+        managed_database_exists,
+        pitr_staging_database_name,
+        rename_managed_user_database_on_instance,
         list_managed_databases,
         list_managed_instances_in_resource_group,
         list_resource_groups,
@@ -35,14 +40,20 @@ try:
         managed_database_id,
         normalize_restore_point_in_time,
         poll_async_operation,
+        preflight_point_in_time_restore,
         resolve_restore_point_in_time,
         start_point_in_time_restore,
         AUTO_RESTORE_POINT_KEYWORDS,
     )
 except ImportError:
+    from azure_migration_tool.src.azure_mgmt.mi_managed_database_copy import run_managed_database_copy
     from azure_migration_tool.src.azure_mgmt.mi_pitr_restore import (
         delete_managed_database,
+        get_managed_instance_fqdn,
         get_managed_instance_location,
+        managed_database_exists,
+        pitr_staging_database_name,
+        rename_managed_user_database_on_instance,
         list_managed_databases,
         list_managed_instances_in_resource_group,
         list_resource_groups,
@@ -50,6 +61,7 @@ except ImportError:
         managed_database_id,
         normalize_restore_point_in_time,
         poll_async_operation,
+        preflight_point_in_time_restore,
         resolve_restore_point_in_time,
         start_point_in_time_restore,
         AUTO_RESTORE_POINT_KEYWORDS,
@@ -103,7 +115,7 @@ class MiPitrRestoreTab:
         self._busy = busy
         btn_state = tk.DISABLED if busy else tk.NORMAL
         cb_state = "disabled" if busy else "normal"
-        for w in (self.btn_load_subs, self.btn_test, self.btn_start, self.btn_copy_sel):
+        for w in (self.btn_load_subs, self.btn_restore_pitr, self.btn_restore_copy):
             w.config(state=btn_state)
         for cb in (
             self.src_sub_cb,
@@ -254,14 +266,17 @@ class MiPitrRestoreTab:
 
         btn_row = ttk.Frame(scrollable)
         btn_row.pack(fill=tk.X, padx=10, pady=8)
-        self.btn_test = ttk.Button(btn_row, text="Test: resolve target MI location", command=self._on_test_click)
-        self.btn_test.pack(side=tk.LEFT, padx=(0, 8))
-        self.btn_start = ttk.Button(btn_row, text="Start restore + poll until done", command=self._on_start_click)
-        self.btn_start.pack(side=tk.LEFT, padx=(0, 8))
-        self.btn_copy_sel = ttk.Button(
-            btn_row, text="Copy source selection → target", command=self._copy_source_to_target
+        self.btn_restore_pitr = ttk.Button(
+            btn_row, text="Restore (MI PITR)", command=self._on_start_click, width=22
         )
-        self.btn_copy_sel.pack(side=tk.LEFT)
+        self.btn_restore_pitr.pack(side=tk.LEFT, padx=(0, 8))
+        self.btn_restore_copy = ttk.Button(
+            btn_row,
+            text="Restore (Copy Managed Database)",
+            command=self._on_start_copy_click,
+            width=32,
+        )
+        self.btn_restore_copy.pack(side=tk.LEFT)
 
         log_frame = ttk.LabelFrame(scrollable, text="Log", padding=6)
         log_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=8)
@@ -926,6 +941,177 @@ class MiPitrRestoreTab:
 
         threading.Thread(target=run, daemon=True).start()
 
+    def _on_start_copy_click(self) -> None:
+        if self._busy:
+            return
+        if get_shared_azure_credential is None:
+            messagebox.showerror("Error", "azure-identity not available.")
+            return
+
+        src_sub, src_rg, src_mi, src_db, e1 = self._resolve_src_ids()
+        if e1:
+            messagebox.showwarning("Source", e1)
+            return
+        tgt_sub, tgt_rg, tgt_mi, e2 = self._resolve_tgt_ids()
+        if e2:
+            messagebox.showwarning("Target", e2)
+            return
+        new_db = (self.tgt_new_db_var.get() or "").strip()
+        if not new_db:
+            messagebox.showwarning("Target", "Enter the target database name.")
+            return
+        if (
+            src_sub.casefold() == tgt_sub.casefold()
+            and src_rg.casefold() == tgt_rg.casefold()
+            and src_mi.casefold() == tgt_mi.casefold()
+        ):
+            messagebox.showerror(
+                "Copy managed database",
+                "Source and target must be different managed instances.",
+            )
+            return
+
+        try:
+            poll_sec = float(self.poll_sec_var.get().strip() or "15")
+            timeout_sec = float(self.timeout_sec_var.get().strip() or "7200")
+        except ValueError:
+            messagebox.showerror("Invalid number", "Poll interval and max wait must be numbers.")
+            return
+
+        drop_final_for_cutover = False
+        try:
+            cred_chk = get_shared_azure_credential(self._cred_log)
+        except Exception as ex:
+            messagebox.showerror("Azure", str(ex))
+            return
+
+        if src_db.casefold() == new_db.casefold():
+            ex_final, _ = managed_database_exists(
+                cred_chk,
+                subscription_id=tgt_sub,
+                resource_group=tgt_rg,
+                managed_instance=tgt_mi,
+                database_name=new_db,
+            )
+            if ex_final:
+                messagebox.showerror(
+                    "Target database already exists",
+                    f"'{new_db}' already exists on target. Drop it first or use MI PITR.",
+                )
+                return
+        else:
+            live_exists, live_chk_err = managed_database_exists(
+                cred_chk,
+                subscription_id=tgt_sub,
+                resource_group=tgt_rg,
+                managed_instance=tgt_mi,
+                database_name=new_db,
+            )
+            if live_exists:
+                if not messagebox.askokcancel(
+                    "Target database already exists",
+                    (
+                        f"'{new_db}' exists on target.\n\n"
+                        f"Copy will use Azure name '{src_db}' (same as source), then drop '{new_db}' "
+                        f"and rename to '{new_db}'.\n\nOK to continue?"
+                    ),
+                ):
+                    return
+                drop_final_for_cutover = True
+            elif live_chk_err:
+                messagebox.showwarning("Target check", live_chk_err)
+
+        def run():
+            self.frame.after(0, lambda: self._set_busy(True))
+            self.frame.after(0, lambda: self._log("Starting managed database COPY…"))
+
+            def plog(m: str) -> None:
+                self.frame.after(0, lambda p=m: self._log(p))
+
+            try:
+                cred = get_shared_azure_credential(self._cred_log)
+                src_loc, err = get_managed_instance_location(cred, src_sub, src_rg, src_mi)
+                if err or not src_loc:
+                    plog(f"[X] Source MI location: {err}")
+                    return
+                mi_fqdn, fqdn_err = get_managed_instance_fqdn(cred, tgt_sub, tgt_rg, tgt_mi)
+                if fqdn_err or not mi_fqdn:
+                    plog(f"[X] Target MI host: {fqdn_err}")
+                    return
+
+                copy_arm_name = src_db
+                rename_needed = new_db.casefold() != copy_arm_name.casefold()
+                if rename_needed:
+                    plog(
+                        f"Copy ARM name '{copy_arm_name}' (must match source); "
+                        f"final name '{new_db}' after completeMove."
+                    )
+                plog("Using fresh copy (latest source data; not resuming prior ARM copy history).")
+
+                ok, msg = run_managed_database_copy(
+                    cred,
+                    source_subscription_id=src_sub,
+                    source_resource_group=src_rg,
+                    source_managed_instance=src_mi,
+                    source_database=src_db,
+                    source_location=src_loc,
+                    destination_subscription_id=tgt_sub,
+                    destination_resource_group=tgt_rg,
+                    destination_managed_instance=tgt_mi,
+                    destination_database=copy_arm_name,
+                    poll_interval_sec=max(15.0, poll_sec),
+                    timeout_sec=timeout_sec,
+                    log=plog,
+                )
+                if not ok:
+                    plog(f"[X] {msg}")
+                    self.frame.after(0, lambda: messagebox.showerror("Copy failed", msg[:1500]))
+                    return
+                plog(f"[OK] {msg}")
+                if rename_needed:
+                    final_live, _ = managed_database_exists(
+                        cred,
+                        subscription_id=tgt_sub,
+                        resource_group=tgt_rg,
+                        managed_instance=tgt_mi,
+                        database_name=new_db,
+                    )
+                    do_drop = drop_final_for_cutover or final_live
+                    if do_drop:
+                        dres = delete_managed_database(
+                            cred,
+                            subscription_id=tgt_sub,
+                            resource_group=tgt_rg,
+                            managed_instance=tgt_mi,
+                            database_name=new_db,
+                        )
+                        if dres.ok and dres.async_operation_url:
+                            poll_async_operation(
+                                cred,
+                                dres.async_operation_url,
+                                poll_interval_sec=poll_sec,
+                                timeout_sec=timeout_sec,
+                                log=plog,
+                            )
+                    ok_ren, ren_err = rename_managed_user_database_on_instance(
+                        host=mi_fqdn,
+                        from_database=copy_arm_name,
+                        to_database=new_db,
+                        log=plog,
+                    )
+                    if not ok_ren:
+                        plog(f"[X] Rename: {ren_err}")
+                        return
+                self.frame.after(
+                    0, lambda: messagebox.showinfo("Copy complete", f"Database '{new_db}' on '{tgt_mi}'.")
+                )
+            except Exception as ex:
+                plog(f"[X] {ex}")
+            finally:
+                self.frame.after(0, lambda: self._set_busy(False))
+
+        threading.Thread(target=run, daemon=True).start()
+
     def _on_start_click(self) -> None:
         if self._busy:
             return
@@ -964,50 +1150,155 @@ class MiPitrRestoreTab:
 
         source_arm = managed_database_id(src_sub, src_rg, src_mi, src_db)
 
-        drop_existing_name: Optional[str] = None
+        staging_swap = False
         try:
             cred_chk = get_shared_azure_credential(self._cred_log)
         except Exception as ex:
             messagebox.showerror("Azure", f"Could not get credentials to check the target database: {ex}")
             return
-        dbs_t, err_lst = list_managed_databases(cred_chk, tgt_sub, tgt_rg, tgt_mi)
-        if err_lst:
-            messagebox.showerror(
-                "Target database check",
-                (
-                    f"Could not list databases on the target managed instance, so '{new_db}' was not checked "
-                    f"for a name conflict.\n\n{err_lst}"
-                ),
+        live_exists, live_chk_err = managed_database_exists(
+            cred_chk,
+            subscription_id=tgt_sub,
+            resource_group=tgt_rg,
+            managed_instance=tgt_mi,
+            database_name=new_db,
+        )
+        if live_chk_err:
+            messagebox.showwarning(
+                "Target check",
+                f"Could not verify whether '{new_db}' exists (will re-check before restore):\n{live_chk_err}",
             )
-            return
-        collision = next((d for d in dbs_t if d.casefold() == new_db.casefold()), None)
-        if collision is not None:
-            if not messagebox.askyesno(
-                "Database already exists",
+        elif live_exists:
+            staged = pitr_staging_database_name(new_db)
+            if not messagebox.askokcancel(
+                "Target database already exists",
                 (
-                    f"A managed database named '{collision}' already exists on '{tgt_mi}'.\n\n"
-                    "Point-in-time restore needs that name to be free. You can delete the existing database "
-                    "here (Azure ARM), then this tool will run the restore.\n\n"
-                    "This does not create a backup for you. Take a BACPAC export, native backup, or use your own "
-                    "retention copy before you continue if you need to keep the data.\n\n"
-                    "Delete the existing database and continue with restore?"
+                    f"'{new_db}' already exists on '{tgt_mi}'.\n\n"
+                    f"OK = continue: PITR to '{staged}', drop '{new_db}', rename staging to '{new_db}'.\n"
+                    "Cancel = stop (nothing changed).\n\n"
+                    "Rename is blocked if the database is in a failover group."
                 ),
             ):
                 return
-            drop_existing_name = collision
+            st_exists, st_err = managed_database_exists(
+                cred_chk,
+                subscription_id=tgt_sub,
+                resource_group=tgt_rg,
+                managed_instance=tgt_mi,
+                database_name=staged,
+            )
+            if st_exists:
+                messagebox.showerror(
+                    "Staging name blocked",
+                    f"Database '{staged}' already exists on the target MI. Drop or rename it first.",
+                )
+                return
+            if st_err:
+                messagebox.showwarning(
+                    "Target check",
+                    f"Could not verify staging name '{staged}': {st_err}",
+                )
+            staging_swap = True
 
-        def run(drop_name: Optional[str] = drop_existing_name):
+        pf = preflight_point_in_time_restore(
+            cred_chk,
+            source_database_arm_id=source_arm,
+            requested=rp_raw,
+        )
+        if not pf.ok:
+            warn_lines = "\n".join(f"  ! {w}" for w in pf.warnings)
+            msg = pf.error or "PITR preflight failed."
+            if warn_lines:
+                msg += "\n" + warn_lines
+            messagebox.showerror(
+                "PITR preflight failed",
+                msg + "\n\nNo target database was deleted.",
+            )
+            return
+
+        def run(use_staging_swap: bool = staging_swap):
             self.frame.after(0, lambda: self._set_busy(True))
             self.frame.after(0, lambda: self._log("=" * 60))
             self.frame.after(0, lambda: self._log("Starting MI PITR restore (ARM)…"))
             self.frame.after(0, lambda: self._log(f"Source database ARM ID:\n{source_arm}"))
             self.frame.after(0, lambda: self._log(f"Restore point requested: {rp_raw or 'latest'}"))
+            if pf.restore_point:
+                self.frame.after(0, lambda r=pf.restore_point: self._log(f"Preflight restore point (UTC): {r}"))
 
             def plog(m: str) -> None:
                 self.frame.after(0, lambda p=m: self._log(p))
 
             try:
                 cred = get_shared_azure_credential(self._cred_log)
+
+                loc, err = get_managed_instance_location(cred, tgt_sub, tgt_rg, tgt_mi)
+                if err or not loc:
+                    self.frame.after(0, lambda: self._log(f"[X] Could not read target MI: {err}"))
+                    self.frame.after(0, lambda: messagebox.showerror("Error", err or "No location"))
+                    return
+
+                use_cutover = use_staging_swap
+                restore_as = pitr_staging_database_name(new_db) if use_cutover else new_db
+                live_exists, live_err = managed_database_exists(
+                    cred,
+                    subscription_id=tgt_sub,
+                    resource_group=tgt_rg,
+                    managed_instance=tgt_mi,
+                    database_name=new_db,
+                )
+                if live_err:
+                    plog(f"(could not verify whether '{new_db}' exists: {live_err})")
+                elif live_exists and not use_cutover:
+                    use_cutover = True
+                    restore_as = pitr_staging_database_name(new_db)
+                    plog(
+                        f"[WARN] Target '{new_db}' already exists. "
+                        f"Continuing side-by-side PITR to '{restore_as}', then cutover."
+                    )
+
+                mi_fqdn, fqdn_err = get_managed_instance_fqdn(cred, tgt_sub, tgt_rg, tgt_mi)
+                if fqdn_err or not mi_fqdn:
+                    self.frame.after(
+                        0, lambda: self._log(f"[X] Could not read MI host for rename: {fqdn_err}")
+                    )
+                    self.frame.after(
+                        0,
+                        lambda: messagebox.showerror("Error", fqdn_err or "Missing MI hostname."),
+                    )
+                    return
+
+                if use_cutover:
+                    staged_exists, staged_err = managed_database_exists(
+                        cred,
+                        subscription_id=tgt_sub,
+                        resource_group=tgt_rg,
+                        managed_instance=tgt_mi,
+                        database_name=restore_as,
+                    )
+                    if staged_exists:
+                        self.frame.after(
+                            0,
+                            lambda: self._log(
+                                f"[X] Staging database '{restore_as}' already exists. Drop or rename first."
+                            ),
+                        )
+                        self.frame.after(
+                            0,
+                            lambda: messagebox.showerror(
+                                "Staging name blocked",
+                                f"Database '{restore_as}' already exists on the target MI.",
+                            ),
+                        )
+                        return
+                    self.frame.after(
+                        0,
+                        lambda: self._log(
+                            f"Side-by-side PITR: restoring to '{restore_as}' while '{new_db}' stays online…"
+                        ),
+                    )
+
+                self.frame.after(0, lambda: self._log(f"Target MI location: {loc}"))
+
                 rp, rp_resolve_err = resolve_restore_point_in_time(
                     cred,
                     source_database_arm_id=source_arm,
@@ -1020,55 +1311,6 @@ class MiPitrRestoreTab:
                     self.frame.after(0, lambda: messagebox.showerror("Restore time", msg))
                     return
                 self.frame.after(0, lambda: self._log(f"Restore point (UTC): {rp}"))
-
-                loc, err = get_managed_instance_location(cred, tgt_sub, tgt_rg, tgt_mi)
-                if err or not loc:
-                    self.frame.after(0, lambda: self._log(f"[X] Could not read target MI: {err}"))
-                    self.frame.after(0, lambda: messagebox.showerror("Error", err or "No location"))
-                    return
-
-                self.frame.after(0, lambda: self._log(f"Target MI location: {loc}"))
-
-                if drop_name:
-                    self.frame.after(
-                        0,
-                        lambda n=drop_name: self._log(f"Deleting existing target database '{n}' (ARM DELETE)…"),
-                    )
-                    dres = delete_managed_database(
-                        cred,
-                        subscription_id=tgt_sub,
-                        resource_group=tgt_rg,
-                        managed_instance=tgt_mi,
-                        database_name=drop_name,
-                    )
-                    if not dres.ok:
-                        self.frame.after(0, lambda: self._log(f"[X] Delete failed: {dres.error}"))
-                        self.frame.after(
-                            0,
-                            lambda: messagebox.showerror("Delete failed", dres.error or "Unknown error"),
-                        )
-                        return
-                    if dres.async_operation_url:
-                        self.frame.after(
-                            0,
-                            lambda u=dres.async_operation_url: self._log(f"Delete async URL:\n{u}"),
-                        )
-                        ok_del, msg_del, _ = poll_async_operation(
-                            cred,
-                            dres.async_operation_url,
-                            poll_interval_sec=max(5.0, poll_sec),
-                            timeout_sec=max(60.0, timeout_sec),
-                            log=plog,
-                        )
-                        if not ok_del:
-                            self.frame.after(0, lambda: self._log(f"[X] Delete did not finish: {msg_del}"))
-                            self.frame.after(
-                                0,
-                                lambda: messagebox.showerror("Delete failed or timed out", str(msg_del)[:1500]),
-                            )
-                            return
-                    self.frame.after(0, lambda: self._log("[OK] Existing target database removed; starting restore…"))
-
                 self.frame.after(0, lambda: self._log("Submitting PUT (PointInTimeRestore)…"))
 
                 start = start_point_in_time_restore(
@@ -1076,7 +1318,7 @@ class MiPitrRestoreTab:
                     target_subscription_id=tgt_sub,
                     target_resource_group=tgt_rg,
                     target_managed_instance=tgt_mi,
-                    new_database_name=new_db,
+                    new_database_name=restore_as,
                     source_database_arm_id=source_arm,
                     restore_point_in_time_utc=rp,
                     location=loc,
@@ -1097,7 +1339,69 @@ class MiPitrRestoreTab:
                         timeout_sec=max(60.0, timeout_sec),
                         log=plog,
                     )
-                    if ok:
+                    if not ok:
+                        self.frame.after(0, lambda: self._log(f"[X] Restore failed or timed out: {msg}"))
+                        self.frame.after(0, lambda: messagebox.showerror("Restore failed", msg[:1500]))
+                    elif use_cutover:
+                        self.frame.after(0, lambda: self._log(f"[OK] PITR completed on '{restore_as}': {msg}"))
+                        self.frame.after(0, lambda: self._log(f"Cutover: dropping live database '{new_db}'…"))
+                        dres = delete_managed_database(
+                            cred,
+                            subscription_id=tgt_sub,
+                            resource_group=tgt_rg,
+                            managed_instance=tgt_mi,
+                            database_name=new_db,
+                        )
+                        if not dres.ok:
+                            self.frame.after(0, lambda: self._log(f"[X] Delete failed: {dres.error}"))
+                            self.frame.after(
+                                0,
+                                lambda: messagebox.showerror("Delete failed", dres.error or "Unknown"),
+                            )
+                            return
+                        if dres.async_operation_url:
+                            ok_del, msg_del, _ = poll_async_operation(
+                                cred,
+                                dres.async_operation_url,
+                                poll_interval_sec=max(5.0, poll_sec),
+                                timeout_sec=max(60.0, timeout_sec),
+                                log=plog,
+                            )
+                            if not ok_del:
+                                self.frame.after(
+                                    0, lambda: self._log(f"[X] Delete did not finish: {msg_del}")
+                                )
+                                self.frame.after(
+                                    0,
+                                    lambda: messagebox.showerror("Delete failed or timed out", str(msg_del)[:1500]),
+                                )
+                                return
+                        assert mi_fqdn
+                        self.frame.after(
+                            0,
+                            lambda: self._log(f"Renaming '{restore_as}' → '{new_db}'…"),
+                        )
+                        ok_ren, ren_err = rename_managed_user_database_on_instance(
+                            host=mi_fqdn,
+                            from_database=restore_as,
+                            to_database=new_db,
+                            log=plog,
+                        )
+                        if not ok_ren:
+                            self.frame.after(0, lambda: self._log(f"[X] Rename failed: {ren_err}"))
+                            self.frame.after(
+                                0, lambda: messagebox.showerror("Rename failed", (ren_err or "")[:1500])
+                            )
+                            return
+                        self.frame.after(0, lambda: self._log(f"[OK] Cutover complete: '{new_db}' is live."))
+                        self.frame.after(
+                            0,
+                            lambda: messagebox.showinfo(
+                                "Restore complete",
+                                f"Database '{new_db}' on '{tgt_mi}' is live with PITR data.",
+                            ),
+                        )
+                    else:
                         self.frame.after(0, lambda: self._log(f"[OK] Restore completed: {msg}"))
                         self.frame.after(
                             0,
@@ -1106,9 +1410,6 @@ class MiPitrRestoreTab:
                                 f"Database '{new_db}' on '{tgt_mi}' should be available.\n\n{msg}",
                             ),
                         )
-                    else:
-                        self.frame.after(0, lambda: self._log(f"[X] Restore failed or timed out: {msg}"))
-                        self.frame.after(0, lambda: messagebox.showerror("Restore failed", msg[:1500]))
                 else:
                     self.frame.after(
                         0,

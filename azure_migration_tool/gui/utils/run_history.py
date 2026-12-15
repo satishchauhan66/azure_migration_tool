@@ -41,6 +41,36 @@ def _duration_seconds(started: Optional[str], ended: Optional[str]) -> Optional[
     return max(0.0, (b - a).total_seconds())
 
 
+def display_log_lines(row: Dict[str, Any], *, limit: int = 400) -> List[str]:
+    """Log lines for AgentOps UI: history first, then on-disk pipeline.log / result tail."""
+    logs = [str(x) for x in list(row.get("log_lines") or []) if str(x).strip()]
+    if logs:
+        return logs[-limit:]
+    tree = (row.get("run_tree_path") or row.get("validation_tree") or "").strip()
+    if tree:
+        plog = Path(tree) / "logs" / "pipeline.log"
+        if plog.is_file():
+            try:
+                file_lines = plog.read_text(encoding="utf-8", errors="replace").splitlines()
+                if file_lines:
+                    return file_lines[-limit:]
+            except OSError:
+                pass
+    rp = (row.get("result_path") or "").strip()
+    if rp and Path(rp).is_file():
+        try:
+            data = json.loads(Path(rp).read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            data = None
+        if isinstance(data, dict):
+            tail = data.get("_log_tail")
+            if isinstance(tail, list):
+                from_tail = [str(x) for x in tail if str(x).strip()]
+                if from_tail:
+                    return from_tail[-limit:]
+    return []
+
+
 def load_run_history(limit: int = 200) -> List[Dict[str, Any]]:
     path = _history_path()
     if not path.is_file():
@@ -85,7 +115,7 @@ def summarize_result_progress(result: Optional[Dict[str, Any]]) -> str:
         return ""
     steps = result.get("steps") or {}
     parts: List[str] = []
-    for name in ("backup", "upload", "restore"):
+    for name in ("backup", "upload", "restore", "schema_validation", "data_validation"):
         block = steps.get(name)
         if isinstance(block, dict):
             st = (block.get("status") or "").strip()
@@ -214,7 +244,8 @@ def update_run_history_step(
 ) -> None:
     jid = (job_id or "").strip()
     step_key = (step or "").strip().lower()
-    if not jid or step_key not in ("backup", "upload", "restore"):
+    allowed = ("backup", "upload", "restore", "schema_validation", "data_validation")
+    if not jid or step_key not in allowed:
         return
     try:
         from gui.utils.agent_ops_progress import default_step_state, format_step_chips, parse_percent
@@ -229,7 +260,7 @@ def update_run_history_step(
         if row is None:
             return False
         state = dict(row.get("step_state") or default_step_state())
-        for name in ("backup", "upload", "restore"):
+        for name in allowed:
             if name not in state or not isinstance(state.get(name), dict):
                 state[name] = {"status": "pending", "percent": None}
         st = (status or "").strip().lower()
@@ -308,7 +339,10 @@ def record_pipeline_run_started(
             "backup": {"status": "pending", "percent": None},
             "upload": {"status": "pending", "percent": None},
             "restore": {"status": "pending", "percent": None},
+            "schema_validation": {"status": "pending", "percent": None},
+            "data_validation": {"status": "pending", "percent": None},
         },
+        "run_tree_path": "",
         "log_lines": [],
         "ended_utc": None,
         "duration_sec": None,
@@ -374,6 +408,13 @@ def record_pipeline_run(
     errors = result.get("errors") or []
     meta = _metadata_from_job(job)
     progress = summarize_result_progress(result)
+    try:
+        from gui.utils.agent_ops_progress import step_state_from_pipeline_result
+    except ImportError:
+        from azure_migration_tool.gui.utils.agent_ops_progress import (
+            step_state_from_pipeline_result,
+        )
+    final_step_state = step_state_from_pipeline_result(result, job)
     entry: Dict[str, Any] = {
         "id": str(uuid.uuid4()),
         "recorded_utc": datetime.now(timezone.utc).isoformat(),
@@ -388,6 +429,7 @@ def record_pipeline_run(
         "databases_preview": preview,
         "progress": progress,
         "current_step": "",
+        "step_state": final_step_state,
         "started_utc": result.get("started_utc"),
         "ended_utc": result.get("ended_utc"),
         "duration_sec": _duration_seconds(result.get("started_utc"), result.get("ended_utc")),
@@ -400,6 +442,7 @@ def record_pipeline_run(
         "app_version": (result.get("provenance") or {}).get("app_version") or "",
         "effective_job_path": result.get("effective_job_path") or "",
         "brief_path": (result.get("artifact_paths") or {}).get("brief_markdown") or "",
+        "run_tree_path": result.get("validation_tree") or result.get("run_tree_path") or "",
     }
 
     jid = (entry.get("job_id") or "").strip()
@@ -408,14 +451,24 @@ def record_pipeline_run(
         running = _find_running_row(rows, jid) if jid else None
         if running:
             entry["log_lines"] = list(running.get("log_lines") or [])[-400:]
-            entry["step_state"] = running.get("step_state") or entry.get("step_state")
             entry["id"] = running.get("id") or entry.get("id")
-            if not (entry.get("progress") or "").strip():
-                try:
-                    from gui.utils.agent_ops_progress import format_step_chips
-                except ImportError:
-                    from azure_migration_tool.gui.utils.agent_ops_progress import format_step_chips
-                entry["progress"] = format_step_chips(entry.get("step_state"))
+        if not entry.get("log_lines"):
+            tail = result.get("_log_tail")
+            if isinstance(tail, list):
+                entry["log_lines"] = [str(x) for x in tail if str(x).strip()][-400:]
+            merged = dict(running.get("step_state") or final_step_state)
+            for key, slot in final_step_state.items():
+                st = (slot.get("status") or "pending").lower()
+                if st not in ("pending", ""):
+                    merged[key] = slot
+            entry["step_state"] = merged
+            try:
+                from gui.utils.agent_ops_progress import format_step_chips
+            except ImportError:
+                from azure_migration_tool.gui.utils.agent_ops_progress import format_step_chips
+            chips = format_step_chips(entry.get("step_state"))
+            if chips:
+                entry["progress"] = chips
         if jid:
             rows[:] = [
                 r

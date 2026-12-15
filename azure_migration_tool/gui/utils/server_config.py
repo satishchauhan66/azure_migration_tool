@@ -46,6 +46,39 @@ def load_saved_servers() -> List[Dict]:
         return []
 
 
+def _normalize_db_type(db_type: Optional[str]) -> str:
+    return (db_type or "sqlserver").strip().lower()
+
+
+def _server_entries_match(
+    srv: Dict,
+    *,
+    server: str,
+    auth: str,
+    user: str,
+    db_type: Optional[str],
+    port: Optional[str] = None,
+    database: Optional[str] = None,
+    schema: Optional[str] = None,
+) -> bool:
+    """True when an existing saved row is the same connection profile."""
+    t = _normalize_db_type(db_type)
+    st = _normalize_db_type(srv.get("db_type"))
+    if st != t:
+        return False
+    if (srv.get("server") or "").strip() != (server or "").strip():
+        return False
+    if (srv.get("user") or "").strip() != (user or "").strip():
+        return False
+    if t in ("db2", "mysql", "mariadb"):
+        return (
+            (srv.get("port") or "").strip() == (port or "").strip()
+            and (srv.get("database") or "").strip() == (database or "").strip()
+            and (srv.get("schema") or "").strip() == (schema or "").strip()
+        )
+    return (srv.get("auth") or "").strip() == (auth or "").strip()
+
+
 def save_server_config(
     server: str,
     auth: str,
@@ -79,13 +112,18 @@ def save_server_config(
     try:
         servers = load_saved_servers()
         
-        # Check if server already exists (match by server, auth, user, and db_type)
         existing_index = None
         for idx, srv in enumerate(servers):
-            if (srv.get('server') == server and 
-                srv.get('auth') == auth and 
-                srv.get('user') == user and
-                srv.get('db_type', 'sqlserver') == (db_type or 'sqlserver')):
+            if _server_entries_match(
+                srv,
+                server=server,
+                auth=auth,
+                user=user,
+                db_type=db_type,
+                port=port,
+                database=database,
+                schema=schema,
+            ):
                 existing_index = idx
                 break
         
@@ -101,6 +139,14 @@ def save_server_config(
             'database': database or '',
             'schema': schema or ''
         }
+        auth_l = (auth or "").strip().lower()
+        db_l = (db_type or "").strip().lower()
+        if "@" in (user or "") and auth_l in (
+            "entra_mfa",
+            "azure_cli",
+            "device_code",
+        ) and db_l in ("mysql", "mariadb"):
+            server_config["entra_user"] = (user or "").strip()
         
         if existing_index is not None:
             # Update existing
@@ -121,9 +167,30 @@ def save_server_config(
         return False
 
 
+def delete_server_config_by_display_name(display_name: str) -> bool:
+    """Delete a saved server by its display name (dropdown label)."""
+    try:
+        servers = load_saved_servers()
+        original_count = len(servers)
+        servers = [
+            srv for srv in servers
+            if (srv.get("display_name") or "") != (display_name or "")
+        ]
+        if len(servers) < original_count:
+            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump(servers, f, indent=2, ensure_ascii=False)
+            logger.info("Deleted server configuration: %s", display_name)
+            return True
+        logger.warning("Server configuration not found: %s", display_name)
+        return False
+    except Exception as e:
+        logger.error("Error deleting server configuration: %s", e)
+        return False
+
+
 def delete_server_config(server: str, auth: str, user: str) -> bool:
     """
-    Delete a server configuration.
+    Delete a server configuration (SQL Server style match on server/auth/user).
     
     Args:
         server: Server name/address
@@ -140,9 +207,12 @@ def delete_server_config(server: str, auth: str, user: str) -> bool:
         original_count = len(servers)
         servers = [
             srv for srv in servers
-            if not (srv.get('server') == server and 
-                   srv.get('auth') == auth and 
-                   srv.get('user') == user)
+            if not (
+                srv.get('server') == server
+                and srv.get('auth') == auth
+                and srv.get('user') == user
+                and _normalize_db_type(srv.get("db_type")) == "sqlserver"
+            )
         ]
         
         if len(servers) < original_count:
@@ -186,3 +256,64 @@ def get_server_config(display_name: str) -> Optional[Dict]:
         if srv.get('display_name') == display_name:
             return srv
     return None
+
+
+def resolve_server_config(selection: str) -> Optional[Dict]:
+    """Match saved profile by display name, hostname, or exact server field."""
+    needle = (selection or "").strip()
+    if not needle:
+        return None
+    hit = get_server_config(needle)
+    if hit:
+        return dict(hit)
+    key = needle.casefold()
+    for srv in load_saved_servers():
+        dn = (srv.get("display_name") or "").strip()
+        host = (srv.get("server") or "").strip()
+        if dn and dn.casefold() == key:
+            return dict(srv)
+        if host and host.casefold() == key:
+            return dict(srv)
+    return None
+
+
+def find_saved_config_for_server_database(
+    server: str,
+    database: str,
+) -> Optional[Dict]:
+    """Best saved row for this host + database (or host-only if database empty)."""
+    host_key = (server or "").strip().casefold()
+    db_key = (database or "").strip().casefold()
+    if not host_key:
+        return None
+    host_only: Optional[Dict] = None
+    for srv in load_saved_servers():
+        if (srv.get("server") or "").strip().casefold() != host_key:
+            continue
+        saved_db = (srv.get("database") or "").strip().casefold()
+        if db_key and saved_db == db_key:
+            return dict(srv)
+        if not saved_db and host_only is None:
+            host_only = dict(srv)
+    return host_only
+
+
+def list_saved_databases_for_server(server: str) -> List[str]:
+    """Database names from saved profiles for this host (deduped, order preserved)."""
+    host_key = (server or "").strip().casefold()
+    if not host_key:
+        return []
+    seen: set[str] = set()
+    out: List[str] = []
+    for srv in load_saved_servers():
+        if (srv.get("server") or "").strip().casefold() != host_key:
+            continue
+        db = (srv.get("database") or "").strip()
+        if not db:
+            continue
+        dk = db.casefold()
+        if dk in seen:
+            continue
+        seen.add(dk)
+        out.append(db)
+    return out

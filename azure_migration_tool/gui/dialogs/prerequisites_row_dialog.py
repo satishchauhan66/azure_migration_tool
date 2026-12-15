@@ -710,7 +710,8 @@ def open_prerequisites_row_dialog(
             if not pairs:
                 messagebox.showwarning(
                     "Row",
-                    "Load source databases and tick at least one row to add.",
+                    "Load source databases, then tick rows or select multiple rows "
+                    "(Ctrl/Shift+click) before Add rows.",
                     parent=dlg,
                 )
                 return

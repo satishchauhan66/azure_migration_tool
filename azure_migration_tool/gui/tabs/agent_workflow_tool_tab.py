@@ -115,6 +115,8 @@ class AgentWorkflowToolTab:
         self.step_backup_var = tk.BooleanVar(value=True)
         self.step_upload_var = tk.BooleanVar(value=True)
         self.step_restore_var = tk.BooleanVar(value=True)
+        self.step_schema_validation_var = tk.BooleanVar(value=True)
+        self.step_data_validation_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(steps, text="1. Local backup", variable=self.step_backup_var).pack(
             anchor=tk.W
         )
@@ -124,6 +126,24 @@ class AgentWorkflowToolTab:
         ttk.Checkbutton(steps, text="3. Restore on target", variable=self.step_restore_var).pack(
             anchor=tk.W
         )
+        ttk.Checkbutton(
+            steps,
+            text="4. Schema validation (after restore)",
+            variable=self.step_schema_validation_var,
+        ).pack(anchor=tk.W)
+        ttk.Checkbutton(
+            steps,
+            text="5. Data validation (row counts after restore)",
+            variable=self.step_data_validation_var,
+        ).pack(anchor=tk.W)
+        for var in (
+            self.step_backup_var,
+            self.step_upload_var,
+            self.step_restore_var,
+            self.step_schema_validation_var,
+            self.step_data_validation_var,
+        ):
+            var.trace_add("write", lambda *_: self._sync_json_preview())
 
         src = ttk.LabelFrame(form, text="Source SQL Server", padding=8)
         src.grid(row=3, column=0, columnspan=2, sticky=tk.EW, pady=4)
@@ -716,6 +736,8 @@ class AgentWorkflowToolTab:
                 "backup": bool(self.step_backup_var.get()),
                 "upload": bool(self.step_upload_var.get()),
                 "restore": bool(self.step_restore_var.get()),
+                "schema_validation": bool(self.step_schema_validation_var.get()),
+                "data_validation": bool(self.step_data_validation_var.get()),
             },
             "source": {
                 "server": (self.main_window.shared_src_server.get() or "").strip(),
@@ -760,6 +782,8 @@ class AgentWorkflowToolTab:
         self.step_backup_var.set(bool(steps.get("backup", True)))
         self.step_upload_var.set(bool(steps.get("upload", True)))
         self.step_restore_var.set(bool(steps.get("restore", True)))
+        self.step_schema_validation_var.set(bool(steps.get("schema_validation", True)))
+        self.step_data_validation_var.set(bool(steps.get("data_validation", True)))
         src = job.get("source") or {}
         if src.get("server"):
             self.main_window.shared_src_server.set(src["server"])
@@ -1108,9 +1132,23 @@ class AgentWorkflowToolTab:
         job["_run_origin"] = "gui-agent"
 
         try:
-            from azure_migration_tool.worker.__main__ import _validate_job
+            from azure_migration_tool.worker.__main__ import _prepare_job, _validate_job
         except ImportError:
-            from worker.__main__ import _validate_job  # type: ignore[no-redef]
+            from worker.__main__ import _prepare_job, _validate_job  # type: ignore[no-redef]
+        _prepare_job(job)
+
+        try:
+            from gui.utils.run_history import record_pipeline_run_started
+        except ImportError:
+            from azure_migration_tool.gui.utils.run_history import record_pipeline_run_started
+        record_pipeline_run_started(job, origin="gui-agent")
+
+        try:
+            from gui.utils.agent_ops_progress import make_agent_ops_hooks
+        except ImportError:
+            from azure_migration_tool.gui.utils.agent_ops_progress import make_agent_ops_hooks
+        hist_log, progress_cb = make_agent_ops_hooks(job)
+
         issues = _validate_job(job)
         if issues:
             if not messagebox.askyesno(
@@ -1127,6 +1165,7 @@ class AgentWorkflowToolTab:
         self.log_text.delete("1.0", tk.END)
 
         def log(msg: str) -> None:
+            hist_log(msg)
             self.frame.after(0, lambda m=msg: self._log(m))
 
         def run() -> None:
@@ -1140,7 +1179,11 @@ class AgentWorkflowToolTab:
                 )
             summary: Dict[str, Any] = {}
             try:
-                summary = run_bulk_local_backup_blob_restore_job(job, log=log)
+                summary = run_bulk_local_backup_blob_restore_job(
+                    job,
+                    log=log,
+                    progress_callback=progress_cb,
+                )
             except Exception as exc:
                 log(f"ERROR: {exc}")
                 summary = {"status": "failed", "errors": [str(exc)]}

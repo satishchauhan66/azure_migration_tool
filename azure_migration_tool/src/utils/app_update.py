@@ -1,6 +1,6 @@
 # Author: S@tish Ch@uhan
 
-"""Check GitHub Releases and apply silent background updates (Windows frozen exe)."""
+"""Check GitHub Releases and stage the NSIS setup for in-app upgrade (Windows frozen exe)."""
 
 from __future__ import annotations
 
@@ -36,16 +36,17 @@ class UpdateInfo:
 
     @property
     def download_url(self) -> Optional[str]:
-        """Preferred asset URL (portable exe, else installer)."""
-        return self.portable_download_url or self.setup_download_url
+        """NSIS setup installer URL from the release."""
+        return self.setup_download_url
 
     @property
     def is_update_available(self) -> bool:
         return version_tuple(self.latest_version) > version_tuple(self.current_version)
 
     @property
-    def can_apply_silently(self) -> bool:
-        return bool(self.portable_download_url)
+    def can_download_in_app(self) -> bool:
+        """True when the release includes AzureMigrationTool_Setup_*.exe."""
+        return bool(self.setup_download_url)
 
 
 def version_tuple(version: str) -> Tuple[int, ...]:
@@ -162,9 +163,9 @@ def _classify_asset_urls(assets: list) -> Tuple[Optional[str], Optional[str]]:
     return portable_url, setup_url
 
 
-def staged_exe_path(version: str) -> Path:
+def staged_setup_path(version: str) -> Path:
     safe = re.sub(r"[^\w.\-]+", "_", version.strip())
-    return updates_dir() / f"AzureMigrationTool_{safe}.exe"
+    return updates_dir() / f"AzureMigrationTool_Setup_{safe}.exe"
 
 
 def read_staged_update() -> Optional[dict]:
@@ -181,10 +182,11 @@ def read_staged_update() -> Optional[dict]:
         return None
 
 
-def write_staged_update(version: str, exe_path: Path) -> None:
+def write_staged_update(version: str, setup_path: Path) -> None:
     payload = {
         "version": version.strip(),
-        "exe_path": str(exe_path.resolve()),
+        "exe_path": str(setup_path.resolve()),
+        "kind": "setup",
         "downloaded_at": datetime.now(timezone.utc).isoformat(),
     }
     with open(staged_manifest_path(), "w", encoding="utf-8") as f:
@@ -198,21 +200,29 @@ def clear_staged_update() -> None:
         pass
 
 
-def get_ready_staged_exe(current_version: str) -> Optional[Tuple[str, Path]]:
-    """Return (version, path) when a newer build is already downloaded."""
+def get_ready_staged_setup(current_version: str) -> Optional[Tuple[str, Path]]:
+    """Return (version, setup_path) when a newer NSIS setup is already downloaded."""
     data = read_staged_update()
     if not data:
         return None
     version = str(data.get("version") or "").strip()
     exe_raw = str(data.get("exe_path") or "").strip()
+    kind = str(data.get("kind") or "setup").strip().lower()
+    if kind != "setup":
+        return None
     if not version or not exe_raw:
         return None
     if version_tuple(version) <= version_tuple(current_version):
         return None
-    exe_path = Path(exe_raw)
-    if not exe_path.is_file() or exe_path.stat().st_size < 1024 * 1024:
+    setup_path = Path(exe_raw)
+    if not setup_path.is_file() or setup_path.stat().st_size < 1024 * 1024:
         return None
-    return version, exe_path
+    return version, setup_path
+
+
+def get_ready_staged_exe(current_version: str) -> Optional[Tuple[str, Path]]:
+    """Alias for get_ready_staged_setup (NSIS-only in-app updates)."""
+    return get_ready_staged_setup(current_version)
 
 
 def auto_update_allowed() -> bool:
@@ -300,7 +310,7 @@ def should_prompt_for_update(info: UpdateInfo) -> bool:
 
 
 def should_silent_download(info: UpdateInfo) -> bool:
-    if not info.is_update_available or not info.can_apply_silently:
+    if not info.is_update_available or not info.can_download_in_app:
         return False
     dismissed = read_dismissed_update_version()
     if dismissed == info.latest_version:
@@ -343,93 +353,25 @@ def download_and_stage_update(
     info: UpdateInfo,
     progress_callback: Optional[ProgressCallback] = None,
 ) -> Path:
-    """Download the portable exe and record it in the staged manifest."""
-    url = info.portable_download_url
+    """Download the NSIS setup from the release and record it in the staged manifest."""
+    url = info.setup_download_url
     if not url:
-        raise ValueError("No portable executable is available for silent update.")
-    dest = staged_exe_path(info.latest_version)
+        raise ValueError("No NSIS setup (AzureMigrationTool_Setup_*.exe) on this release.")
+    dest = staged_setup_path(info.latest_version)
     download_release_asset(url, dest, progress_callback=progress_callback)
     write_staged_update(info.latest_version, dest)
     return dest
 
 
-def spawn_apply_update_when_process_exits(
-    pid: int,
-    target_exe: Path,
-    staged_exe: Path,
-    restart: bool = True,
-) -> None:
-    """Replace target_exe with staged_exe after pid exits (Windows only)."""
-    if not sys.platform.startswith("win"):
-        return
-
-    script_dir = Path(_app_data_dir()) / "update"
-    script_dir.mkdir(parents=True, exist_ok=True)
-    ps1 = script_dir / "apply_update.ps1"
-    ps1.write_text(
-        _APPLY_UPDATE_PS1,
-        encoding="utf-8",
-    )
-
-    target = str(target_exe.resolve())
-    staged = str(staged_exe.resolve())
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    subprocess.Popen(
-        [
-            "powershell.exe",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-WindowStyle",
-            "Hidden",
-            "-File",
-            str(ps1),
-            "-ProcessId",
-            str(pid),
-            "-Target",
-            target,
-            "-Source",
-            staged,
-            "-Restart",
-            "1" if restart else "0",
-        ],
-        creationflags=creationflags,
-        close_fds=True,
-    )
-
-
-_APPLY_UPDATE_PS1 = r"""param(
-    [int]$ProcessId,
-    [string]$Target,
-    [string]$Source,
-    [string]$Restart = "1"
-)
-$ErrorActionPreference = "Stop"
-if ($ProcessId -gt 0) {
-    Wait-Process -Id $ProcessId -ErrorAction SilentlyContinue
-}
-Start-Sleep -Seconds 2
-if (-not (Test-Path -LiteralPath $Source)) { exit 2 }
-$backup = "$Target.prev"
-if (Test-Path -LiteralPath $Target) {
-    Move-Item -LiteralPath $Target -Destination $backup -Force
-}
-try {
-    Copy-Item -LiteralPath $Source -Destination $Target -Force
-    if (Test-Path -LiteralPath $backup) {
-        Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
-    }
-} catch {
-    if (Test-Path -LiteralPath $backup) {
-        Move-Item -LiteralPath $backup -Destination $Target -Force
-    }
-    exit 1
-}
-if ($Restart -eq "1") {
-    Start-Process -FilePath $Target
-}
-exit 0
-"""
+def launch_staged_installer(setup_path: Path) -> None:
+    """Start the downloaded NSIS setup (closes this app first via installer taskkill)."""
+    path = setup_path.resolve()
+    if not path.is_file():
+        raise FileNotFoundError(str(path))
+    if sys.platform.startswith("win"):
+        os.startfile(str(path))  # type: ignore[attr-defined]
+    else:
+        subprocess.Popen([str(path)], close_fds=True)
 
 
 def resolve_github_repo() -> str:

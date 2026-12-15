@@ -240,7 +240,15 @@ def get_azure_cli_account() -> Dict[str, Any]:
         data = json.loads(stdout or "{}")
         out["logged_in"] = True
         user = data.get("user") or {}
-        out["user"] = str(user.get("name") or user.get("userPrincipalName") or "")
+        upn = str(user.get("userPrincipalName") or "").strip()
+        display = str(user.get("name") or "").strip()
+        # Prefer UPN — Azure MySQL Entra needs email; ``name`` is often a short Windows id.
+        if "@" in upn:
+            out["user"] = upn
+        elif "@" in display:
+            out["user"] = display
+        else:
+            out["user"] = upn or display
         out["subscription"] = str(data.get("name") or data.get("id") or "")
         out["tenant"] = str(data.get("tenantId") or "")
         out["message"] = f"Signed in as {out['user']}" if out["user"] else "Signed in."

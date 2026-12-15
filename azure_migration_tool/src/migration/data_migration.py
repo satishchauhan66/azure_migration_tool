@@ -199,6 +199,84 @@ def disable_all_foreign_keys(cur, logger: Optional[logging.Logger] = None):
                 logger.warning("Could not disable FK %s: %s", r.fk_name, e)
 
 
+def foreign_keys_touching_table(cur, schema: str, table: str) -> List[Tuple[str, str, str]]:
+    """FK constraints on or referencing schema.table: (parent_schema, parent_table, fk_name)."""
+    obj = f"{schema}.{table}"
+    cur.execute(
+        """
+        SELECT OBJECT_SCHEMA_NAME(fk.parent_object_id) AS sch,
+               OBJECT_NAME(fk.parent_object_id) AS tbl,
+               fk.name AS fk_name
+        FROM sys.foreign_keys fk
+        WHERE fk.parent_object_id = OBJECT_ID(?, 'U')
+           OR fk.referenced_object_id = OBJECT_ID(?, 'U')
+        ORDER BY sch, tbl, fk_name;
+        """,
+        obj,
+        obj,
+    )
+    return [(r.sch, r.tbl, r.fk_name) for r in cur.fetchall()]
+
+
+def disable_foreign_keys_for_table(
+    cur, schema: str, table: str, logger: Optional[logging.Logger] = None
+) -> List[Tuple[str, str, str]]:
+    """NOCHECK FKs that involve this table. Returns the constraints that were disabled."""
+    touched: List[Tuple[str, str, str]] = []
+    for sch, tbl, fk_name in foreign_keys_touching_table(cur, schema, table):
+        sql = f"ALTER TABLE {qident(sch)}.{qident(tbl)} NOCHECK CONSTRAINT {qident(fk_name)};"
+        try:
+            cur.execute(sql)
+            touched.append((sch, tbl, fk_name))
+            if logger:
+                logger.info("Disabled FK: %s.%s.%s", sch, tbl, fk_name)
+        except Exception as e:
+            if logger:
+                logger.warning("Could not disable FK %s: %s", fk_name, e)
+    return touched
+
+
+def enable_foreign_keys_list(
+    cur, fk_list: List[Tuple[str, str, str]], logger: Optional[logging.Logger] = None
+) -> None:
+    """Re-enable FKs previously disabled via disable_foreign_keys_for_table."""
+    for sch, tbl, fk_name in fk_list:
+        sql = f"ALTER TABLE {qident(sch)}.{qident(tbl)} WITH CHECK CHECK CONSTRAINT {qident(fk_name)};"
+        try:
+            cur.execute(sql)
+            if logger:
+                logger.info("Enabled FK: %s.%s.%s", sch, tbl, fk_name)
+        except Exception as e:
+            if logger:
+                logger.warning("Could not enable FK %s: %s", fk_name, e)
+
+
+def disable_triggers_for_table(
+    cur, schema: str, table: str, logger: Optional[logging.Logger] = None
+) -> bool:
+    try:
+        cur.execute(f"ALTER TABLE {qident(schema)}.{qident(table)} DISABLE TRIGGER ALL;")
+        if logger:
+            logger.info("Disabled triggers on %s.%s", schema, table)
+        return True
+    except Exception as e:
+        if logger:
+            logger.warning("Could not disable triggers on %s.%s: %s", schema, table, e)
+        return False
+
+
+def enable_triggers_for_table(
+    cur, schema: str, table: str, logger: Optional[logging.Logger] = None
+) -> None:
+    try:
+        cur.execute(f"ALTER TABLE {qident(schema)}.{qident(table)} ENABLE TRIGGER ALL;")
+        if logger:
+            logger.info("Enabled triggers on %s.%s", schema, table)
+    except Exception as e:
+        if logger:
+            logger.warning("Could not enable triggers on %s.%s: %s", schema, table, e)
+
+
 def enable_all_foreign_keys(cur, logger: Optional[logging.Logger] = None):
     """Re-enable all foreign key constraints."""
     cur.execute("""

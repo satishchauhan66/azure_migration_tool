@@ -54,8 +54,22 @@ def list_display_names() -> List[str]:
 def get_by_display_name(name: str) -> Optional[Dict[str, Any]]:
     for entry in load_all():
         if _display_name(entry) == name:
-            return dict(entry)
+            return _normalize_inventory_entry(entry)
     return None
+
+
+def _normalize_inventory_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """Map legacy/alternate keys to src_* fields used by the dialog."""
+    row = dict(entry)
+    row.setdefault("src_server", row.get("server") or "")
+    row.setdefault("src_db", row.get("database") or row.get("db") or "")
+    row.setdefault("src_user", row.get("user") or "")
+    row.setdefault("src_password", row.get("password") or "")
+    row.setdefault("src_auth", row.get("auth") or "windows")
+    plat = str(row.get("platform") or "sql").lower()
+    if plat in ("sqlserver", "azure_mi"):
+        row["platform"] = "sql"
+    return row
 
 
 def _match_key(entry: Dict[str, Any]) -> tuple:

@@ -41,44 +41,16 @@ def main() -> int:
     user = (row.get("entra_user") or row.get("user") or "").strip()
     database = (row.get("database") or DB_DEFAULT).strip()
 
-    if auth in ("entra_mfa", "azure_cli", "device_code") and (
-        not user or user.lower() == "mysqladmin"
-    ):
-        import pymysql
+    if auth in ("entra_mfa", "azure_cli", "device_code"):
+        from gui.utils.mysql_connection import resolve_mysql_entra_login_name
 
-        sql_pw = row.get("password") or ""
-        sql_user = (row.get("user") or "mysqladmin").strip()
-        if sql_pw:
-            probe = pymysql.connect(
-                host=host,
-                port=port,
-                user=sql_user,
-                password=sql_pw,
-                database="mysql",
-                connect_timeout=30,
-                charset="utf8mb4",
-                ssl={"ssl": {}},
-            )
-            try:
-                with probe.cursor() as cur:
-                    cur.execute(
-                        "SELECT user FROM mysql.user WHERE plugin='aad_auth' LIMIT 1"
-                    )
-                    stub_row = cur.fetchone()
-            finally:
-                probe.close()
-            if stub_row and stub_row[0]:
-                stub = str(stub_row[0])
-                # Azure stores a truncated group name in mysql.user; try common completions.
-                for candidate in (
-                    stub,
-                    stub + "utors",
-                    stub + "ibutors",
-                    "AZC_IT-66degrees-Sandbox-Contributors",
-                ):
-                    if candidate:
-                        user = candidate
-                        break
+        user = resolve_mysql_entra_login_name(
+            user,
+            host,
+            sql_admin_user=(row.get("user") or "mysqladmin").strip(),
+            sql_admin_password=row.get("password") or "",
+            port=port,
+        )
 
     ep = MysqlEndpoint(
         host=host,

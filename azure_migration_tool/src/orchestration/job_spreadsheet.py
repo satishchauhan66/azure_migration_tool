@@ -254,6 +254,8 @@ def _merge_rows_to_job(rows: Sequence[Dict[str, str]]) -> Dict[str, Any]:
             "backup": _first_bool(rows, "step_backup", True),
             "upload": _first_bool(rows, "step_upload", True),
             "restore": _first_bool(rows, "step_restore", True),
+            "schema_validation": _first_bool(rows, "step_schema_validation", True),
+            "data_validation": _first_bool(rows, "step_data_validation", True),
         },
         "source": {
             "server": _first_non_empty(rows, "source_server"),
@@ -401,6 +403,10 @@ def prerequisite_row_to_job(
         local = job.setdefault("local_backup", {})
         if isinstance(local, dict):
             local["path"] = backup_unc
+    step_block = job.setdefault("steps", {})
+    if isinstance(step_block, dict):
+        step_block.setdefault("schema_validation", True)
+        step_block.setdefault("data_validation", True)
     return job
 
 

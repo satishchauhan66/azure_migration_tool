@@ -25,6 +25,9 @@ azure-mgmt-storage>=21.0.0
 jaydebeapi>=1.2.3
 jpype1>=1.5.0
 
+# DB2 database listing / inventory over SSH (Database users tab)
+paramiko>=3.0
+
 # MySQL / MariaDB (validation tabs, connection widget)
 mariadb>=1.1.0
 pymysql>=1.1.0

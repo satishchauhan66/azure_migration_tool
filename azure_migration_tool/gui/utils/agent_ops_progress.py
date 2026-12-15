@@ -11,7 +11,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 LogFn = Callable[[str], None]
 ProgressFn = Callable[[str, str, str, str], None]
 
-_STEP_NAMES = ("backup", "upload", "restore")
+_PIPELINE_STEP_NAMES = ("backup", "upload", "restore")
+_VALIDATION_STEP_NAMES = ("schema_validation", "data_validation")
+_STEP_NAMES = _PIPELINE_STEP_NAMES + _VALIDATION_STEP_NAMES
 _MAX_LOG_LINES = 400
 
 
@@ -136,10 +138,56 @@ def enrich_step_state(
     return state
 
 
+def step_state_from_pipeline_result(
+    result: Optional[Dict[str, Any]],
+    job: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Build AgentOps step_state from worker result.steps (+ skipped validation when disabled)."""
+    state = default_step_state()
+    steps = (result or {}).get("steps") or {}
+    for key in _STEP_NAMES:
+        block = steps.get(key)
+        if not isinstance(block, dict):
+            continue
+        st = (block.get("status") or "").strip().lower()
+        if not st:
+            continue
+        pct: Optional[float] = None
+        if st == "success":
+            pct = 100.0
+        elif st == "failed":
+            pct = 0.0
+        state[key] = {"status": st, "percent": pct}
+
+    if job is not None:
+        try:
+            from src.orchestration.agent_validation import validation_flags_from_job
+        except ImportError:
+            try:
+                from azure_migration_tool.src.orchestration.agent_validation import (
+                    validation_flags_from_job,
+                )
+            except ImportError:
+                validation_flags_from_job = None  # type: ignore[misc, assignment]
+        if validation_flags_from_job is not None:
+            do_schema, do_data = validation_flags_from_job(job)
+            if not do_schema and (state["schema_validation"].get("status") or "pending") == "pending":
+                state["schema_validation"] = {"status": "skipped", "percent": None}
+            if not do_data and (state["data_validation"].get("status") or "pending") == "pending":
+                state["data_validation"] = {"status": "skipped", "percent": None}
+    return state
+
+
 def format_step_chips(step_state: Optional[Dict[str, Any]]) -> str:
     step_state = step_state or {}
     parts: List[str] = []
-    labels = {"backup": "Backup", "upload": "Upload", "restore": "Restore"}
+    labels = {
+        "backup": "Backup",
+        "upload": "Upload",
+        "restore": "Restore",
+        "schema_validation": "Schema",
+        "data_validation": "Data",
+    }
     for key in _STEP_NAMES:
         slot = step_state.get(key) if isinstance(step_state.get(key), dict) else {}
         st = (slot.get("status") or "pending").lower()
@@ -151,6 +199,8 @@ def format_step_chips(step_state: Optional[Dict[str, Any]]) -> str:
             parts.append(f"{label}:FAIL")
         elif st == "skipped":
             parts.append(f"{label}:skip")
+        elif st in ("pending", ""):
+            parts.append(f"{label}:—")
         elif st == "running":
             if pct is not None:
                 parts.append(f"{label}:{int(round(float(pct)))}%")

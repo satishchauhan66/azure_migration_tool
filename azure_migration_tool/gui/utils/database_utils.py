@@ -6,6 +6,7 @@ Database utility functions for GUI.
 
 import pyodbc
 import logging
+import re
 import threading
 from typing import List, Optional, Union
 import sys
@@ -547,4 +548,321 @@ def list_databases(
             "pass tk_root=your Toplevel/Frame.",
             auth_l,
         )
+    return _run()
+
+
+def _dedupe_preserve_order(names: List[str]) -> List[str]:
+    seen: set[str] = set()
+    out: List[str] = []
+    for name in names:
+        text = (name or "").strip()
+        if not text:
+            continue
+        key = text.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(text)
+    return out
+
+
+def _parse_db2_list_db_directory_rows(rows, description) -> List[str]:
+    """Parse SYSPROC.ADMIN_CMD('LIST DB DIRECTORY') output from JDBC."""
+    aliases: List[str] = []
+    columns = [str(col[0] if isinstance(col, (tuple, list)) else col) for col in (description or [])]
+    for row in rows or []:
+        cells = [str(c or "").strip() for c in row]
+        for cell in cells:
+            if not cell:
+                continue
+            match = re.search(r"database alias\s*[=:]\s*([^\s,;]+)", cell, flags=re.I)
+            if match:
+                aliases.append(match.group(1))
+        for idx, col_name in enumerate(columns):
+            if "alias" not in col_name.lower():
+                continue
+            if idx >= len(cells):
+                continue
+            val = cells[idx]
+            if val and "database alias" not in val.lower():
+                aliases.append(val)
+    return _dedupe_preserve_order(aliases)
+
+
+def _db2_jdbc_catalog_names(conn) -> List[str]:
+    names: List[str] = []
+    try:
+        jconn = getattr(conn, "jconn", None)
+        if jconn is None:
+            return names
+        rs = jconn.getMetaData().getCatalogs()
+        while rs.next():
+            text = str(rs.getString(1) or "").strip()
+            if text:
+                names.append(text)
+        try:
+            rs.close()
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return _dedupe_preserve_order(names)
+
+
+def _list_db2_databases_via_catalog(
+    host: str,
+    port: int,
+    user: str,
+    password: str,
+    catalog: str,
+    *,
+    timeout: int = 60,
+) -> List[str]:
+    if connect_to_db2_jdbc:
+        conn = connect_to_db2_jdbc(host, port, catalog, user, password, timeout=timeout)
+    else:
+        conn = _connect_to_db2_jdbc_internal(
+            host, port, catalog, user, password, timeout=timeout, logger=logger
+        )
+    try:
+        cur = conn.cursor()
+        names: List[str] = []
+        try:
+            cur.execute("CALL SYSPROC.ADMIN_CMD(?)", ["LIST DB DIRECTORY"])
+            while True:
+                if cur.description:
+                    rows = cur.fetchall()
+                    names.extend(_parse_db2_list_db_directory_rows(rows, cur.description))
+                try:
+                    more = cur.nextset()
+                except Exception:
+                    break
+                if not more:
+                    break
+        except Exception as exc:
+            logger.debug("DB2 ADMIN_CMD LIST DB DIRECTORY failed (%s); trying JDBC catalogs.", exc)
+        if not names:
+            names = _db2_jdbc_catalog_names(conn)
+        if not names:
+            names = [catalog]
+        return _dedupe_preserve_order(names)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _db2_can_connect(
+    host: str,
+    port: int,
+    user: str,
+    password: str,
+    database: str,
+    *,
+    timeout: int = 12,
+) -> bool:
+    try:
+        if connect_to_db2_jdbc:
+            conn = connect_to_db2_jdbc(
+                host, port, database, user, password, timeout=timeout
+            )
+        else:
+            conn = _connect_to_db2_jdbc_internal(
+                host,
+                port,
+                database,
+                user,
+                password,
+                timeout=timeout,
+                logger=logger,
+            )
+        try:
+            conn.close()
+        except Exception:
+            pass
+        return True
+    except Exception:
+        return False
+
+
+def _db2_known_databases_for_host(host: str) -> List[str]:
+    try:
+        from gui.utils.server_config import load_saved_servers
+    except ImportError:
+        from azure_migration_tool.gui.utils.server_config import load_saved_servers
+
+    target = (host or "").strip().casefold()
+    if not target:
+        return []
+    names: List[str] = []
+    for row in load_saved_servers():
+        if (row.get("db_type") or "").strip().lower() != "db2":
+            continue
+        if (row.get("server") or "").strip().casefold() != target:
+            continue
+        db = (row.get("database") or "").strip()
+        if db:
+            names.append(db)
+    return _dedupe_preserve_order(names)
+
+
+def list_db2_databases(
+    host: str,
+    user: str,
+    password: str,
+    catalog_database: Optional[str] = None,
+    *,
+    port: int = 50000,
+    timeout: int = 60,
+    filter_connectable: bool = False,
+    ssh_user: Optional[str] = None,
+    ssh_password: Optional[str] = None,
+    ssh_port: int = 22,
+    ssh_key_path: Optional[str] = None,
+    try_ssh_first: bool = True,
+) -> List[str]:
+    """List DB2 databases using one known catalog connection (not the login name)."""
+    if not host or not user or not password:
+        raise ValueError("Host, user, and password are required.")
+
+    catalog = (catalog_database or "").strip()
+
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        port = 50000
+
+    names: List[str] = []
+    if try_ssh_first:
+        try:
+            from gui.utils.db2_ssh_discovery import list_db2_databases_via_ssh
+        except ImportError:
+            from azure_migration_tool.gui.utils.db2_ssh_discovery import (
+                list_db2_databases_via_ssh,
+            )
+        su = (ssh_user or user or "").strip()
+        sp = ssh_password if ssh_password is not None else password
+        if su and sp:
+            try:
+                names = list_db2_databases_via_ssh(
+                    host,
+                    su,
+                    sp,
+                    ssh_port=ssh_port,
+                    ssh_key_path=ssh_key_path,
+                    timeout=max(timeout, 60),
+                )
+                logger.info("SSH listed %d DB2 database(s) on %s", len(names), host)
+            except Exception as exc:
+                logger.info("SSH DB2 list skipped (%s), falling back to JDBC.", exc)
+
+    if names:
+        names = _dedupe_preserve_order(names + _db2_known_databases_for_host(host))
+        if not filter_connectable or len(names) <= 1:
+            return names
+        probe_timeout = min(12, max(5, int(timeout / 4)))
+        reachable = [
+            db
+            for db in names
+            if _db2_can_connect(host, port, user, password, db, timeout=probe_timeout)
+        ]
+        if reachable:
+            return _dedupe_preserve_order(reachable)
+        return names
+
+    if not catalog:
+        raise ValueError(
+            "Enter one DB2 database you can connect to, or enable SSH access on port 22 "
+            "so the tool can run db2 list db directory."
+        )
+
+    try:
+        names = _list_db2_databases_via_catalog(
+            host, port, user, password, catalog, timeout=timeout
+        )
+    except Exception as exc:
+        err_text = str(exc)
+        hint = ""
+        if "28000" in err_text or "authorization" in err_text.lower():
+            hint = (
+                " If this login cannot use JDBC, use SSH (PuTTY/Pageant or ssh_user) "
+                "and set catalog database to one you can reach (e.g. D_AUPY)."
+            )
+        raise RuntimeError(
+            f"Could not connect to DB2 catalog database '{catalog}' on {host}: {exc}.{hint}"
+        ) from exc
+
+    names = _dedupe_preserve_order(names + _db2_known_databases_for_host(host))
+
+    if not filter_connectable or len(names) <= 1:
+        return names
+
+    probe_timeout = min(12, max(5, int(timeout / 4)))
+    reachable = [
+        db
+        for db in names
+        if _db2_can_connect(
+            host, port, user, password, db, timeout=probe_timeout
+        )
+    ]
+    if reachable:
+        return _dedupe_preserve_order(reachable)
+    if _db2_can_connect(host, port, user, password, catalog, timeout=probe_timeout):
+        return [catalog]
+    return names
+
+
+def list_sql_schemas(
+    server: str,
+    database: str,
+    auth: str,
+    user: str,
+    password: Optional[str],
+    *,
+    timeout: int = 30,
+    tk_root=None,
+) -> List[str]:
+    """List schemas in a SQL Server / Azure SQL database."""
+
+    def _run() -> List[str]:
+        if connect_to_database:
+            temp_logger = logging.getLogger(__name__)
+            temp_logger.setLevel(logging.WARNING)
+            driver = pick_sql_driver(temp_logger) if pick_sql_driver else None
+            if not driver:
+                raise RuntimeError("No SQL Server ODBC driver found")
+            conn = connect_to_database(
+                server=server,
+                db=database,
+                user=user,
+                driver=driver,
+                auth=(auth or "windows").strip().lower(),
+                password=password,
+                timeout=timeout,
+                logger=temp_logger,
+            )
+        else:
+            conn = connect_with_msal_cache(
+                server=server,
+                database=database,
+                auth=auth,
+                user=user,
+                password=password,
+                timeout=timeout,
+            )
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT name FROM sys.schemas ORDER BY name")
+            return [str(row[0]).strip() for row in cur.fetchall() if row and row[0]]
+        finally:
+            conn.close()
+
+    auth_l = (auth or "").strip().lower()
+    if tk_root is not None and auth_l in _TOKEN_AUTHS_NEED_UI:
+        try:
+            from gui.utils.tk_main_thread import run_on_main_thread
+        except ImportError:
+            from azure_migration_tool.gui.utils.tk_main_thread import run_on_main_thread
+        return run_on_main_thread(tk_root, _run, timeout=float(timeout) + 180.0)
     return _run()

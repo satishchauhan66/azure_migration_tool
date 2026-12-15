@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -21,6 +22,10 @@ API_VERSION_SUBSCRIPTIONS = "2020-01-01"
 API_VERSION_RESOURCE_GROUPS = "2021-04-01"
 
 # System / non-user DB names to hide from restore pickers (MI may still list some).
+# Side-by-side PITR: restore here first while the live database keeps serving traffic.
+PITR_STAGING_SUFFIX = "_restoring"
+MI_USER_DATABASE_NAME_MAX_LEN = 128
+
 _MANAGED_DB_EXCLUDE = frozenset(
     {
         "master",
@@ -67,16 +72,12 @@ def get_access_token(credential: Any) -> str:
     return tok.token
 
 
-def get_managed_instance_location(
+def _get_managed_instance_body(
     credential: Any,
     subscription_id: str,
     resource_group: str,
     managed_instance: str,
-) -> Tuple[Optional[str], Optional[str]]:
-    """
-    GET managed instance to read ``location`` (required on database PUT).
-    Returns (location, error_message).
-    """
+) -> Tuple[Optional[dict], Optional[str]]:
     try:
         token = get_access_token(credential)
         last_err: Optional[str] = None
@@ -88,15 +89,226 @@ def get_managed_instance_location(
             )
             r = requests.get(url, headers=_headers(token), timeout=120)
             if r.status_code == 200:
-                body = r.json()
-                loc = body.get("location")
-                if not loc:
-                    return None, "Response missing 'location' for managed instance."
-                return str(loc), None
+                return r.json() or {}, None
             last_err = _format_http_error("GET managed instance", r)
         return None, last_err or "GET managed instance failed."
     except Exception as ex:
         return None, str(ex)
+
+
+def get_managed_instance_location(
+    credential: Any,
+    subscription_id: str,
+    resource_group: str,
+    managed_instance: str,
+) -> Tuple[Optional[str], Optional[str]]:
+    """
+    GET managed instance to read ``location`` (required on database PUT).
+    Returns (location, error_message).
+    """
+    body, err = _get_managed_instance_body(credential, subscription_id, resource_group, managed_instance)
+    if err or not body:
+        return None, err or "GET managed instance failed."
+    loc = body.get("location")
+    if not loc:
+        return None, "Response missing 'location' for managed instance."
+    return str(loc), None
+
+
+def get_managed_instance_fqdn(
+    credential: Any,
+    subscription_id: str,
+    resource_group: str,
+    managed_instance: str,
+) -> Tuple[Optional[str], Optional[str]]:
+    """GET managed instance host name for ODBC (``fullyQualifiedDomainName`` when present)."""
+    body, err = _get_managed_instance_body(credential, subscription_id, resource_group, managed_instance)
+    if err or not body:
+        return None, err or "GET managed instance failed."
+    props = body.get("properties") or {}
+    fqdn = (props.get("fullyQualifiedDomainName") or "").strip()
+    if fqdn:
+        return fqdn, None
+    dns = (props.get("dnsZone") or "").strip()
+    if dns and managed_instance:
+        return f"{managed_instance}.{dns}", None
+    return None, "Response missing fullyQualifiedDomainName for managed instance."
+
+
+def pitr_staging_database_name(
+    logical_name: str,
+    suffix: str = PITR_STAGING_SUFFIX,
+) -> str:
+    """Target name used while PITR runs alongside the live (hot) database."""
+    base = (logical_name or "").strip()
+    staged = base + suffix
+    if len(staged) <= MI_USER_DATABASE_NAME_MAX_LEN:
+        return staged
+    return base[: MI_USER_DATABASE_NAME_MAX_LEN - len(suffix)] + suffix
+
+
+def _quote_sql_server_db_name(name: str) -> str:
+    return "[" + (name or "").replace("]", "]]") + "]"
+
+
+def _wait_user_database_online_for_rename(
+    conn: Any,
+    database_name: str,
+    *,
+    log: Callable[[str], None],
+    timeout_sec: float = 900.0,
+    poll_interval_sec: float = 10.0,
+) -> Tuple[bool, Optional[str]]:
+    """Wait until sys.databases reports ONLINE (post completeMove / PITR)."""
+    name = (database_name or "").strip()
+    if not name:
+        return False, "Database name is required."
+    deadline = time.monotonic() + max(30.0, timeout_sec)
+    last_state = ""
+    while time.monotonic() < deadline:
+        cur = conn.cursor()
+        try:
+            cur.execute("SELECT state_desc FROM sys.databases WHERE name = ?", name)
+            row = cur.fetchone()
+        finally:
+            try:
+                cur.close()
+            except Exception:
+                pass
+        if not row:
+            log(f"Database '{name}' not visible in sys.databases yet; waiting…")
+        else:
+            last_state = str(row[0] or "").strip()
+            if last_state.upper() == "ONLINE":
+                return True, None
+            log(f"Database '{name}' state is {last_state}; waiting for ONLINE before rename…")
+        time.sleep(max(3.0, poll_interval_sec))
+    return False, (
+        f"Timed out waiting for '{name}' to become ONLINE (last state: {last_state or 'unknown'})."
+    )
+
+
+def _end_other_sessions_on_database(
+    conn: Any,
+    database_name: str,
+    *,
+    log: Callable[[str], None],
+) -> None:
+    """Best-effort disconnect so MODIFY NAME can succeed (MI does not support SINGLE_USER)."""
+    name = (database_name or "").strip()
+    if not name:
+        return
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "SELECT session_id FROM sys.dm_exec_sessions "
+            "WHERE database_id = DB_ID(?) AND session_id <> @@SPID",
+            name,
+        )
+        session_ids = [int(row[0]) for row in cur.fetchall() if row and row[0] is not None]
+    finally:
+        try:
+            cur.close()
+        except Exception:
+            pass
+    for sid in session_ids:
+        kill_cur = conn.cursor()
+        try:
+            log(f"Ending open session {sid} on '{name}' before rename…")
+            kill_cur.execute(f"KILL {sid}")
+            while kill_cur.nextset():
+                pass
+        except Exception as ex:
+            log(f"(could not KILL session {sid}: {ex})")
+        finally:
+            try:
+                kill_cur.close()
+            except Exception:
+                pass
+
+
+def rename_managed_user_database_on_instance(
+    *,
+    host: str,
+    from_database: str,
+    to_database: str,
+    log: Optional[Callable[[str], None]] = None,
+    wait_for_online_sec: float = 900.0,
+) -> Tuple[bool, Optional[str]]:
+    """
+  Cut over after side-by-side PITR: rename staging database to the production name on the MI.
+  Uses Azure CLI token ODBC (same sign-in chain as ARM) against ``master``.
+    """
+    log = log or (lambda _m: None)
+    try:
+        try:
+            from src.utils.database import connect_to_database, pick_sql_driver
+        except ImportError:
+            from azure_migration_tool.src.utils.database import connect_to_database, pick_sql_driver
+
+        temp_log = logging.getLogger("mi_pitr_rename")
+        temp_log.setLevel(logging.WARNING)
+        driver = pick_sql_driver(temp_log)
+        conn = connect_to_database(
+            server=host.strip(),
+            db="master",
+            user="",
+            driver=driver,
+            auth="azure_cli",
+            password=None,
+            timeout=60,
+            logger=temp_log,
+        )
+    except Exception as ex:
+        return False, f"Could not connect to MI master for rename: {ex}"
+
+    try:
+        conn.autocommit = True
+    except Exception:
+        pass
+
+    ok_wait, wait_err = _wait_user_database_online_for_rename(
+        conn,
+        from_database,
+        log=log,
+        timeout_sec=wait_for_online_sec,
+    )
+    if not ok_wait:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        return False, wait_err
+
+    from_q = _quote_sql_server_db_name(from_database)
+    to_q = _quote_sql_server_db_name(to_database)
+    # Azure SQL MI supports MODIFY NAME only (not SET SINGLE_USER / MULTI_USER like on-prem SQL).
+    rename_sql = f"ALTER DATABASE {from_q} MODIFY NAME = {to_q}"
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT 1 FROM sys.databases WHERE name = ?",
+            (to_database or "").strip(),
+        )
+        if cur.fetchone():
+            return False, f"Target name '{to_database}' already exists on the instance."
+        cur.close()
+
+        _end_other_sessions_on_database(conn, from_database, log=log)
+
+        log(f"SQL: {rename_sql}")
+        cur = conn.cursor()
+        cur.execute(rename_sql)
+        while cur.nextset():
+            pass
+        return True, None
+    except Exception as ex:
+        return False, str(ex)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def normalize_restore_point_in_time(value: str) -> Tuple[Optional[str], Optional[str]]:
@@ -122,9 +334,11 @@ def normalize_restore_point_in_time(value: str) -> Tuple[Optional[str], Optional
         return None, f"Invalid date/time: {ex}"
 
 
-# A "latest" restore point is held slightly behind now: MI log backups land every few
-# minutes, so a timestamp at the very edge of the window is often rejected.
-LATEST_RESTORE_POINT_LAG_SECONDS = 360
+# A "latest" restore point is held behind now: MI log backups often land every ~5–10
+# minutes, so a timestamp at the edge of the window is commonly rejected by ARM.
+LATEST_RESTORE_POINT_LAG_SECONDS = 900
+# Extra conservatism when ARM did not return earliestRestorePoint (cannot anchor the window).
+UNKNOWN_WINDOW_EXTRA_LAG_SECONDS = 600
 
 # Values in the restore-point field that mean "work it out from the source database".
 AUTO_RESTORE_POINT_KEYWORDS = frozenset({"", "latest", "auto", "now", "newest"})
@@ -186,6 +400,77 @@ class RestoreWindow:
         return self.earliest or self.creation_date
 
 
+@dataclass
+class PitRestorePreflightResult:
+    """Outcome of validating one source database before destructive target work."""
+
+    source_database_arm_id: str
+    restore_point: Optional[str] = None
+    earliest_utc: Optional[str] = None
+    latest_allowed_utc: Optional[str] = None
+    ok: bool = False
+    error: Optional[str] = None
+    warnings: Tuple[str, ...] = ()
+
+
+def managed_database_exists(
+    credential: Any,
+    *,
+    subscription_id: str,
+    resource_group: str,
+    managed_instance: str,
+    database_name: str,
+) -> Tuple[Optional[bool], Optional[str]]:
+    """
+    Return (exists, error). ``exists`` is None when ARM could not be queried.
+    """
+    try:
+        token = get_access_token(credential)
+        url = (
+            f"{BASE}{managed_database_id(subscription_id, resource_group, managed_instance, database_name)}"
+            f"?api-version={API_VERSION_DATABASE}"
+        )
+        r = requests.get(url, headers=_headers(token), timeout=120)
+        if r.status_code == 200:
+            props = (r.json() or {}).get("properties") or {}
+            st = (props.get("status") or "").strip().lower()
+            if st in ("dropped", "deleting"):
+                return False, None
+            return True, None
+        if r.status_code == 404:
+            return False, None
+        return None, _format_http_error("GET managed database", r)
+    except Exception as ex:
+        return None, str(ex)
+
+
+def get_managed_database_status(
+    credential: Any,
+    *,
+    subscription_id: str,
+    resource_group: str,
+    managed_instance: str,
+    database_name: str,
+) -> Tuple[Optional[str], Optional[str]]:
+    """GET managed database ``properties.status`` (e.g. Online, Copying)."""
+    try:
+        token = get_access_token(credential)
+        url = (
+            f"{BASE}{managed_database_id(subscription_id, resource_group, managed_instance, database_name)}"
+            f"?api-version={API_VERSION_DATABASE}"
+        )
+        r = requests.get(url, headers=_headers(token), timeout=120)
+        if r.status_code == 404:
+            return None, None
+        if r.status_code != 200:
+            return None, _format_http_error("GET managed database", r)
+        props = (r.json() or {}).get("properties") or {}
+        st = (props.get("status") or "").strip()
+        return st or None, None
+    except Exception as ex:
+        return None, str(ex)
+
+
 def get_managed_database_restore_window(
     credential: Any,
     *,
@@ -213,6 +498,87 @@ def get_managed_database_restore_window(
         return RestoreWindow(error=str(ex))
 
 
+def _latest_allowed_restore_time(
+    window: RestoreWindow,
+    *,
+    requested: str = "",
+) -> datetime:
+    """Upper bound for an automatic ('latest') PITR timestamp."""
+    lag = LATEST_RESTORE_POINT_LAG_SECONDS
+    wanted = (requested or "").strip().lower()
+    if wanted in AUTO_RESTORE_POINT_KEYWORDS:
+        if window.error or (window.earliest is None and window.creation_date is None):
+            lag += UNKNOWN_WINDOW_EXTRA_LAG_SECONDS
+    return datetime.now(timezone.utc) - timedelta(seconds=lag)
+
+
+def preflight_point_in_time_restore(
+    credential: Any,
+    *,
+    source_database_arm_id: str,
+    requested: str = "",
+) -> PitRestorePreflightResult:
+    """
+    Validate that a restorable point exists before dropping target databases.
+    Does not start any restore or delete operations.
+    """
+    warnings: List[str] = []
+    parts = parse_managed_database_arm_id(source_database_arm_id)
+    window = RestoreWindow()
+    if parts is None:
+        warnings.append("Could not parse source database ARM id for restore-window GET.")
+    else:
+        window = get_managed_database_restore_window(credential, **parts)
+        if window.error:
+            warnings.append(f"Could not read restore window from ARM: {window.error}")
+        elif window.earliest is None and window.creation_date is None:
+            warnings.append(
+                "ARM response had no earliestRestorePoint or creationDate; using extra lag for 'latest'."
+            )
+
+    latest_dt = _latest_allowed_restore_time(window, requested=requested)
+    latest_iso = _to_arm_utc(latest_dt)
+    lower = window.lower_bound
+    earliest_iso = _to_arm_utc(lower) if lower is not None else None
+
+    if lower is not None and latest_dt < lower:
+        return PitRestorePreflightResult(
+            source_database_arm_id=source_database_arm_id,
+            earliest_utc=earliest_iso,
+            latest_allowed_utc=latest_iso,
+            ok=False,
+            error=(
+                f"No valid restore point: earliest restorable point is {earliest_iso}, "
+                f"but the newest safe point is {latest_iso}. Wait for log backups to catch up and retry."
+            ),
+            warnings=tuple(warnings),
+        )
+
+    rp, err = resolve_restore_point_in_time(
+        credential,
+        source_database_arm_id=source_database_arm_id,
+        requested=requested,
+    )
+    if err or not rp:
+        return PitRestorePreflightResult(
+            source_database_arm_id=source_database_arm_id,
+            earliest_utc=earliest_iso,
+            latest_allowed_utc=latest_iso,
+            ok=False,
+            error=err or "Could not determine a restore point.",
+            warnings=tuple(warnings),
+        )
+
+    return PitRestorePreflightResult(
+        source_database_arm_id=source_database_arm_id,
+        restore_point=rp,
+        earliest_utc=earliest_iso,
+        latest_allowed_utc=latest_iso,
+        ok=True,
+        warnings=tuple(warnings),
+    )
+
+
 def resolve_restore_point_in_time(
     credential: Any,
     *,
@@ -232,7 +598,6 @@ def resolve_restore_point_in_time(
     Returns (restore_point, error_message).
     """
     log = log or (lambda _m: None)
-    latest = datetime.now(timezone.utc) - timedelta(seconds=LATEST_RESTORE_POINT_LAG_SECONDS)
 
     window = RestoreWindow()
     parts = parse_managed_database_arm_id(source_database_arm_id)
@@ -242,6 +607,12 @@ def resolve_restore_point_in_time(
         window = get_managed_database_restore_window(credential, **parts)
         if window.error:
             log(f"(could not read restore window: {window.error})")
+        elif window.earliest is None and window.creation_date is None:
+            log(
+                "(ARM did not return earliestRestorePoint/creationDate; using extra lag for 'latest')"
+            )
+
+    latest = _latest_allowed_restore_time(window, requested=requested)
 
     wanted = (requested or "").strip()
     if wanted.lower() in AUTO_RESTORE_POINT_KEYWORDS:

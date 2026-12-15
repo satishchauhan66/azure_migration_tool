@@ -137,6 +137,12 @@ class PrerequisitesToolTab:
         ttk.Button(run_btn, text="Start migration", command=self._start_migrations, width=16).pack(
             side=tk.LEFT, padx=8
         )
+        ttk.Button(
+            run_btn,
+            text="Schedule…",
+            command=self._schedule_daily_remigration,
+            width=14,
+        ).pack(side=tk.LEFT, padx=2)
         more = tk.Menubutton(run_btn, text="More", relief=tk.RAISED, width=8)
         more_menu = tk.Menu(more, tearoff=0)
         more_menu.add_command(label="Workstation checks…", command=self._run_baseline)
@@ -415,8 +421,8 @@ class PrerequisitesToolTab:
         rows = data if isinstance(data, list) else [data]
         for row in rows:
             self._add_row_from_dict(row)
-        if len(rows) > 1:
-            self.status_var.set(f"Added {len(rows)} row(s).")
+        n = len(rows)
+        self.status_var.set(f"Added {n} row(s)." if n != 1 else "Added 1 row.")
 
     def _edit_row_dialog(self) -> None:
         sel = self.tree.selection()
@@ -630,6 +636,48 @@ class PrerequisitesToolTab:
         job = self._build_mcp_job_for_row(row, project_path)
         label = str(row.get("row_label") or row.get("src_db") or "")
         self._run_prepared_mcp_job(job, row_label=label)
+
+    def _schedule_daily_remigration(self) -> None:
+        sel = list(self.tree.selection())
+        if not sel:
+            messagebox.showwarning(
+                "Schedule",
+                "Select one or more rows to add to the daily remigration schedule.",
+            )
+            return
+        rows: List[Dict[str, Any]] = []
+        for iid in sel:
+            row = dict(self._rows.get(iid) or {})
+            if row:
+                rows.append(row)
+        if not rows:
+            return
+        try:
+            from gui.utils.scheduled_migration import load_config, merge_rows_unique, save_config
+        except ImportError:
+            from azure_migration_tool.gui.utils.scheduled_migration import (
+                load_config,
+                merge_rows_unique,
+                save_config,
+            )
+        cfg = load_config()
+        cfg["rows"] = merge_rows_unique(cfg.get("rows") or [], rows)
+        cfg["blob_defaults"] = self._blob_defaults()
+        pp = getattr(self.main_window, "_project_path", None) or None
+        if pp:
+            cfg["project_path"] = pp
+        if not save_config(cfg):
+            messagebox.showerror("Schedule", "Could not save schedule configuration.")
+            return
+        self.status_var.set(f"Added {len(rows)} row(s) to daily schedule.")
+        mw = self.main_window
+        if messagebox.askyesno(
+            "Schedule",
+            f"Saved {len(rows)} row(s) to Scheduled Migration Control Panel.\n\n"
+            "Open the panel now to enable the master switch and register Windows tasks?",
+        ):
+            if hasattr(mw, "_open_scheduled_migration_control"):
+                mw._open_scheduled_migration_control()
 
     def _start_migrations(self) -> None:
         sel = list(self.tree.selection())

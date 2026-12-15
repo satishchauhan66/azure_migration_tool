@@ -165,7 +165,7 @@ class MainWindow:
         self.root.after(800, self._maybe_show_welcome)
 
         self._staged_update_version: str | None = None
-        self._staged_update_exe: Path | None = None
+        self._staged_update_setup: Path | None = None
 
         # Restore a previously downloaded build (silent update applies on exit)
         self.root.after(1200, self._restore_staged_update_from_disk)
@@ -312,6 +312,10 @@ class MainWindow:
         tools_menu.add_command(label="Install database driver...", command=self._install_odbc_driver)
         tools_menu.add_command(label="Prerequisites (multi-DB)...", command=self._open_prerequisites_tool)
         tools_menu.add_command(
+            label="Scheduled Migration Control Panel…",
+            command=self._open_scheduled_migration_control,
+        )
+        tools_menu.add_command(
             label="Database users (multi-DB)...",
             command=self._open_database_users_tool,
         )
@@ -447,6 +451,14 @@ class MainWindow:
             "azure_migration_tool.gui.tabs.prerequisites_tool_tab",
             "PrerequisitesToolTab",
             "Prerequisites (multi-DB)",
+        )
+
+    def _open_scheduled_migration_control(self):
+        """Daily remigration schedule (Windows Task Scheduler)."""
+        self._open_tool_window(
+            "azure_migration_tool.gui.tabs.scheduled_migration_control_tab",
+            "ScheduledMigrationControlTab",
+            "Scheduled Migration Control Panel",
         )
 
     def _open_database_users_tool(self):
@@ -601,14 +613,25 @@ class MainWindow:
         mod = self._import_app_update()
         if mod.running_exe_path() is None:
             return
-        ready = mod.get_ready_staged_exe(self._get_app_version())
+        ready = mod.get_ready_staged_setup(self._get_app_version())
         if ready:
             self._register_staged_update(ready[0], ready[1])
-            self.update_status(f"Update v{ready[0]} ready — applies when you exit.")
+            self.update_status(f"Update v{ready[0]} ready — use Help > Check for updates to install.")
+            if mod.should_prompt_for_update(
+                mod.UpdateInfo(
+                    current_version=self._get_app_version(),
+                    latest_version=ready[0],
+                    release_page_url="",
+                    portable_download_url=None,
+                    setup_download_url="https://example.com",
+                    release_notes="",
+                )
+            ):
+                self.root.after(2000, lambda: self._prompt_install_ready_update(ready[0]))
 
-    def _register_staged_update(self, version: str, exe_path: Path) -> None:
+    def _register_staged_update(self, version: str, setup_path: Path) -> None:
         self._staged_update_version = version
-        self._staged_update_exe = Path(exe_path)
+        self._staged_update_setup = Path(setup_path)
 
     def _on_update_download_progress(self, downloaded: int, total: int) -> None:
         if total > 0:
@@ -618,12 +641,14 @@ class MainWindow:
             message = "Downloading update in background…"
         self.root.after(0, lambda m=message: self.update_status(m))
 
-    def _on_staged_update_ready(self, version: str, exe_path: Path) -> None:
-        self._register_staged_update(version, exe_path)
-        self.update_status(f"Update v{version} ready — applies when you exit.")
+    def _on_staged_update_ready(self, version: str, setup_path: Path) -> None:
+        self._register_staged_update(version, setup_path)
+        self.update_status(f"Update v{version} downloaded (NSIS setup).")
         mod = self._import_app_update()
         if mod.auto_restart_after_download():
-            self.root.after(1500, self._quit_for_pending_update)
+            self.root.after(1500, self._install_staged_update_now)
+            return
+        self._prompt_install_ready_update(version)
 
     def _start_background_download(self, info) -> None:
         def worker() -> None:
@@ -633,7 +658,10 @@ class MainWindow:
                     info,
                     progress_callback=self._on_update_download_progress,
                 )
-                self.root.after(0, lambda: self._on_staged_update_ready(info.latest_version, path))
+                self.root.after(
+                    0,
+                    lambda: self._on_staged_update_ready(info.latest_version, path),
+                )
             except Exception as exc:
                 if info.release_page_url:
                     self.root.after(
@@ -643,34 +671,41 @@ class MainWindow:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _apply_staged_update_on_exit(self) -> None:
+    def _prompt_install_ready_update(self, version: str) -> None:
+        """Ask user to run the NSIS setup downloaded from GitHub Releases."""
+        current = self._get_app_version()
+        detail = (
+            f"Version {version} is ready (you have {current}).\n\n"
+            "The setup installer was downloaded from GitHub Releases.\n"
+            "Run setup now? This app will close; setup will upgrade your installation."
+        )
+        if messagebox.askyesno("Update ready to install", detail, icon="info"):
+            self._install_staged_update_now()
+        else:
+            self.update_status(
+                f"Update v{version} downloaded — use Help > Check for updates when ready."
+            )
+
+    def _install_staged_update_now(self) -> None:
         mod = self._import_app_update()
-        target = mod.running_exe_path()
-        if target is None:
-            return
-        if self._staged_update_exe is None:
-            ready = mod.get_ready_staged_exe(self._get_app_version())
+        if self._staged_update_setup is None:
+            ready = mod.get_ready_staged_setup(self._get_app_version())
             if ready:
                 self._register_staged_update(ready[0], ready[1])
-        if self._staged_update_exe is None:
+        if self._staged_update_setup is None:
+            messagebox.showerror("Update", "No downloaded setup found.")
             return
-        mod.spawn_apply_update_when_process_exits(
-            os.getpid(),
-            target,
-            self._staged_update_exe,
-            restart=True,
-        )
-
-    def _quit_for_pending_update(self) -> None:
-        """Close the app so the staged build can replace the running exe."""
         try:
-            self._cleanup_spark()
-        except Exception:
-            pass
-        self._apply_staged_update_on_exit()
-        self.root.quit()
-        self.root.destroy()
-        os._exit(0)
+            mod.launch_staged_installer(self._staged_update_setup)
+            try:
+                self._cleanup_spark()
+            except Exception:
+                pass
+            self.root.quit()
+            self.root.destroy()
+            os._exit(0)
+        except Exception as exc:
+            messagebox.showerror("Update", f"Could not start install:\n{exc}")
 
     def _check_for_updates_async(self, interactive: bool = False) -> None:
         """Fetch latest GitHub release; silent background download when possible."""
@@ -707,14 +742,31 @@ class MainWindow:
             if not mod.auto_update_allowed():
                 return
 
-            ready = mod.get_ready_staged_exe(current)
+            ready = mod.get_ready_staged_setup(current)
             if ready:
-                self.root.after(0, lambda r=ready: self._on_staged_update_ready(r[0], r[1]))
+                if mod.should_prompt_for_update(info):
+                    self.root.after(
+                        0,
+                        lambda r=ready: self._on_staged_update_ready(r[0], r[1]),
+                    )
+                else:
+                    self.root.after(
+                        0,
+                        lambda r=ready: self._register_staged_update(r[0], r[1]),
+                    )
                 return
 
             if not mod.should_silent_download(info):
+                if mod.should_prompt_for_update(info):
+                    self.root.after(0, lambda: self._prompt_update_available_download(info))
                 return
 
+            self.root.after(
+                0,
+                lambda: self.update_status(
+                    f"Downloading v{info.latest_version} from GitHub Releases…"
+                ),
+            )
             try:
                 path = mod.download_and_stage_update(
                     info,
@@ -725,31 +777,31 @@ class MainWindow:
                     lambda: self._on_staged_update_ready(info.latest_version, path),
                 )
             except Exception:
-                pass
+                if mod.should_prompt_for_update(info):
+                    self.root.after(0, lambda: self._prompt_update_available_download(info))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _prompt_update(self, info) -> None:
-        """Manual update check — prefer silent download when a portable exe exists."""
+    def _prompt_update_available_download(self, info) -> None:
+        """Startup notification when a newer release exists but is not downloaded yet."""
         mod = self._import_app_update()
-
-        if info.can_apply_silently and mod.running_exe_path() is not None:
+        notes = f"\n\n{info.release_notes}" if info.release_notes else ""
+        if info.can_download_in_app and mod.running_exe_path() is not None:
             message = (
                 f"Version {info.latest_version} is available "
-                f"(you have {info.current_version}).\n\n"
-                "Install in the background when you close the app?"
+                f"(you have {info.current_version}).{notes}\n\n"
+                "Download the NSIS setup from GitHub Releases and run it from this app?"
             )
         else:
             message = (
                 f"Version {info.latest_version} is available "
-                f"(you have {info.current_version}).\n\n"
-                "Open the download page in your browser?"
+                f"(you have {info.current_version}).{notes}\n\n"
+                "Open the releases page in your browser?"
             )
-
         choice = messagebox.askyesnocancel("Update available", message, icon="info")
         if choice is True:
-            if info.can_apply_silently and mod.running_exe_path() is not None:
-                self.update_status("Downloading update in background…")
+            if info.can_download_in_app and mod.running_exe_path() is not None:
+                self.update_status("Downloading update…")
                 self._start_background_download(info)
             else:
                 url = info.download_url or info.release_page_url
@@ -759,6 +811,57 @@ class MainWindow:
                     messagebox.showerror("Update", f"Could not open browser:\n{exc}")
         elif choice is False:
             mod.write_dismissed_update_version(info.latest_version)
+
+    def _prompt_update(self, info) -> None:
+        """Manual Help > Check for updates."""
+        mod = self._import_app_update()
+        ready = mod.get_ready_staged_setup(info.current_version)
+        if ready and ready[0] == info.latest_version:
+            self._register_staged_update(ready[0], ready[1])
+            self._prompt_install_ready_update(ready[0])
+            return
+
+        notes = f"\n\n{info.release_notes}" if info.release_notes else ""
+        releases_url = info.release_page_url or (
+            f"https://github.com/{mod.resolve_github_repo()}/releases"
+        )
+        if info.can_download_in_app and mod.running_exe_path() is not None:
+            message = (
+                f"Version {info.latest_version} is available "
+                f"(you have {info.current_version}).{notes}\n\n"
+                "Yes — download the NSIS setup and install from this app\n"
+                "No — skip this version\n"
+                "Cancel — open releases page in browser"
+            )
+        else:
+            message = (
+                f"Version {info.latest_version} is available "
+                f"(you have {info.current_version}).{notes}\n\n"
+                "Open the download page in your browser?"
+            )
+
+        choice = messagebox.askyesnocancel("Update available", message, icon="info")
+        if choice is True:
+            if info.can_download_in_app and mod.running_exe_path() is not None:
+                self.update_status("Downloading update from GitHub Releases…")
+                self._start_background_download(info)
+            else:
+                try:
+                    webbrowser.open(info.download_url or releases_url)
+                except Exception as exc:
+                    messagebox.showerror("Update", f"Could not open browser:\n{exc}")
+        elif choice is False:
+            mod.write_dismissed_update_version(info.latest_version)
+        elif choice is None and info.can_download_in_app and mod.running_exe_path() is not None:
+            try:
+                webbrowser.open(releases_url)
+            except Exception as exc:
+                messagebox.showerror("Update", f"Could not open browser:\n{exc}")
+        elif choice is None:
+            try:
+                webbrowser.open(info.download_url or releases_url)
+            except Exception as exc:
+                messagebox.showerror("Update", f"Could not open browser:\n{exc}")
 
     def _show_about(self):
         """Show about dialog."""
@@ -791,8 +894,6 @@ Features:
             self._cleanup_spark()
         except Exception as e:
             print(f"Cleanup error: {e}")
-
-        self._apply_staged_update_on_exit()
 
         # Destroy all windows and exit
         self.root.quit()

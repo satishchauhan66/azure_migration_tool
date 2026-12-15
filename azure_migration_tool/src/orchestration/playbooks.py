@@ -238,6 +238,34 @@ def _tool_build_resume_job(
     return build_resume_job(result_path, steps=steps or None, restore_user=restore_user)
 
 
+def _tool_run_schema_validation(
+    result_path: str,
+    job_path: str = "",
+) -> Dict[str, Any]:
+    from azure_migration_tool.src.orchestration.agent_validation import run_validation_from_result_path
+
+    return run_validation_from_result_path(
+        result_path,
+        schema=True,
+        data=False,
+        job_path=job_path,
+    )
+
+
+def _tool_run_data_validation(
+    result_path: str,
+    job_path: str = "",
+) -> Dict[str, Any]:
+    from azure_migration_tool.src.orchestration.agent_validation import run_validation_from_result_path
+
+    return run_validation_from_result_path(
+        result_path,
+        schema=False,
+        data=True,
+        job_path=job_path,
+    )
+
+
 def _tool_list_run_history(limit: int = 50) -> Dict[str, Any]:
     try:
         from gui.utils.run_history import load_run_history, summarize_history
@@ -261,6 +289,8 @@ TOOL_HANDLERS: Dict[str, Callable[..., Dict[str, Any]]] = {
     "import_job_spreadsheet": _tool_import_job_spreadsheet,
     "export_migration_brief": _tool_export_migration_brief,
     "list_run_history": _tool_list_run_history,
+    "run_schema_validation": _tool_run_schema_validation,
+    "run_data_validation": _tool_run_data_validation,
 }
 
 

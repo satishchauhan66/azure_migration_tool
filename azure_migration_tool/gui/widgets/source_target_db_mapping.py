@@ -42,7 +42,7 @@ class SourceTargetDbMappingFrame(ttk.LabelFrame):
             inner,
             columns=("check", "source", "target"),
             show="headings",
-            selectmode="browse",
+            selectmode="extended",
             height=8,
             yscrollcommand=sb.set,
         )
@@ -121,15 +121,30 @@ class SourceTargetDbMappingFrame(ttk.LabelFrame):
         self._refresh_tree()
 
     def get_checked_pairs(self) -> List[Tuple[str, str]]:
-        """Return (source_db, dest_db) for every ticked row."""
+        """Return (source_db, dest_db) for every ticked row (or highlighted row if none ticked)."""
+        seen: set[str] = set()
         pairs: List[Tuple[str, str]] = []
-        for item in self.tree.get_children():
-            if self.tree.set(item, "check") != _CHECKED:
-                continue
-            src = (self.tree.set(item, "source") or "").strip()
-            tgt = (self.tree.set(item, "target") or "").strip()
-            if src:
-                pairs.append((src, tgt or src))
+
+        def _add(src_raw: str, tgt_raw: str = "") -> None:
+            src = (src_raw or "").strip()
+            if not src or src in seen:
+                return
+            seen.add(src)
+            tgt = (tgt_raw or self._db_targets.get(src) or self._target_name_for(src) or "").strip()
+            pairs.append((src, tgt or src))
+
+        for name in self._db_names:
+            if self._db_checked.get(name):
+                _add(name)
+
+        if pairs:
+            return pairs
+
+        for item in self.tree.selection():
+            src = self.tree.set(item, "source")
+            tgt = self.tree.set(item, "target")
+            _add(src, tgt)
+
         return pairs
 
     def _target_name_for(self, src_db: str) -> str:

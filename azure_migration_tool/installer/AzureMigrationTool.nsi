@@ -81,7 +81,7 @@ Unicode True
 !define MUI_ABORTWARNING
 !define MUI_BRANDINGTEXT "Developed by 66Degrees"
 !define MUI_WELCOMEPAGE_TITLE "Welcome to ${PRODUCT_NAME} Setup"
-!define MUI_WELCOMEPAGE_TEXT "This will install ${PRODUCT_NAME} and optional components.$\r$\n$\r$\nYou can install for the current user only, or for all users (requires administrator).$\r$\n$\r$\nIncluded: application; AzCopy (blob upload); Azure CLI (az login for blob auth); BCP/SQL Command Line tools (if bundled); MariaDB client and MyDumper tools (if bundled); ODBC Driver 18 (all-users); Java 17 for DB2/JDBC if bundled.$\r$\nThe app exe already contains the DB2 JDBC driver (db2jcc4.jar).$\r$\n$\r$\nClick Next to continue."
+!define MUI_WELCOMEPAGE_TEXT "This will install ${PRODUCT_NAME} and optional components.$\r$\n$\r$\nIf a previous version is already installed, Setup will close any running instances, uninstall the old version, then install this version.$\r$\n$\r$\nYou can install for the current user only, or for all users (requires administrator).$\r$\n$\r$\nIncluded: application; AzCopy (blob upload); Azure CLI (az login for blob auth); BCP/SQL Command Line tools (if bundled); MariaDB client and MyDumper tools (if bundled); ODBC Driver 18 (all-users); Java 17 for DB2/JDBC if bundled.$\r$\nThe app exe already contains the DB2 JDBC driver (db2jcc4.jar).$\r$\n$\r$\nClick Next to continue."
 !define MUI_FINISHPAGE_TITLE "Completing ${PRODUCT_NAME} Setup"
 !define MUI_FINISHPAGE_TEXT "${PRODUCT_NAME} has been installed.$\r$\n$\r$\nPer-user installs may skip machine-wide MSIs (ODBC / Azure CLI); use All users install or install those tools separately if needed.$\r$\n$\r$\nAfter setup, open the app and click Sign in to Azure (uses Azure CLI / browser).$\r$\n$\r$\nDeveloped by 66Degrees."
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${PRODUCT_EXE}"
@@ -95,10 +95,27 @@ Function un.onInit
   !insertmacro MULTIUSER_UNINIT
 FunctionEnd
 
+; Close every running instance so upgrade/uninstall can replace locked files.
+Function CloseRunningApplication
+  DetailPrint "Closing running ${PRODUCT_NAME} processes..."
+  ; /F force, /T kill process tree; non-zero when nothing is running — ignore.
+  ExecWait '"$SYSDIR\taskkill.exe" /F /IM "${PRODUCT_EXE}" /T' $0
+  Sleep 1500
+FunctionEnd
+
+; Same close logic for the uninstaller binary (must be duplicated for un.*).
+Function un.CloseRunningApplication
+  DetailPrint "Closing running ${PRODUCT_NAME} processes..."
+  ExecWait '"$SYSDIR\taskkill.exe" /F /IM "${PRODUCT_EXE}" /T' $0
+  Sleep 1500
+FunctionEnd
+
 ; Remove a previous install (same scope: current user or all users) before copying new files.
 Function UninstallPreviousVersion
   Push $R1
   Push $R2
+
+  Call CloseRunningApplication
 
   ${if} $MultiUser.InstallMode == "AllUsers"
     Call upv_read_allusers
@@ -311,6 +328,7 @@ SectionEnd
 ; Uninstaller
 ; ---------------------------------------------------------------------------
 Section "Uninstall"
+  Call un.CloseRunningApplication
   Delete "$INSTDIR\${PRODUCT_EXE}"
   Delete "$INSTDIR\Uninstall.exe"
   Delete "$INSTDIR\odbc\msodbcsql18_x64.msi"

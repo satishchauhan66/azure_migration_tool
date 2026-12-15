@@ -87,8 +87,34 @@ from tkinter import ttk, messagebox
 import threading
 
 
+def _maybe_run_scheduled_migration_cli() -> bool:
+    """Headless entry for Windows Task Scheduler (frozen exe and dev)."""
+    argv = sys.argv[1:]
+    if not argv:
+        return False
+    if argv[0] == "--scheduled-migration-run":
+        trigger = "manual"
+        schedule_id = ""
+        if "--trigger" in argv:
+            i = argv.index("--trigger")
+            if i + 1 < len(argv):
+                trigger = argv[i + 1]
+        if "--schedule-id" in argv:
+            i = argv.index("--schedule-id")
+            if i + 1 < len(argv):
+                schedule_id = argv[i + 1]
+        try:
+            from azure_migration_tool.gui.utils.scheduled_migration import run_scheduled_migration
+        except ImportError:
+            from gui.utils.scheduled_migration import run_scheduled_migration
+        raise SystemExit(run_scheduled_migration(trigger=trigger, schedule_id=schedule_id))
+    return False
+
+
 def main():
     """Launch the Azure Migration Tool application."""
+    if _maybe_run_scheduled_migration_cli():
+        return
     # Create root window first (hidden initially for setup)
     root = tk.Tk()
     root.withdraw()  # Hide until setup is complete

@@ -824,13 +824,22 @@ def get_mysql_aad_access_token(
         if not token:
             token = get_aad_token_via_broker(MYSQL_DATABASE_SCOPE, None, None, log)
     elif auth_l == "entra_mfa":
+        login_hint = (user or "").strip() if "@" in (user or "") else None
         token = get_token_via_azure_cli(MYSQL_DATABASE_SCOPE)
+        if not token and login_hint:
+            token = get_aad_token_via_broker(
+                MYSQL_DATABASE_SCOPE, login_hint, None, log
+            )
         if not token:
-            token = get_aad_token_via_broker(MYSQL_DATABASE_SCOPE, None, None, log)
-        if not token and user and ("@" in user or "\\" in user):
-            token = get_aad_token_via_broker(MYSQL_DATABASE_SCOPE, user or None, None, log)
+            token = get_aad_token_via_broker(
+                MYSQL_DATABASE_SCOPE, login_hint, None, log
+            )
     elif auth_l == "device_code":
-        token = get_token_device_code(user or "", log=log, scope=MYSQL_DATABASE_SCOPE)
+        if not (user or "").strip() or "@" not in (user or ""):
+            raise ValueError(
+                "Device code sign-in requires your work email (UPN) in the User/Email field."
+            )
+        token = get_token_device_code(user.strip(), log=log, scope=MYSQL_DATABASE_SCOPE)
     else:
         raise ValueError(
             f"Unsupported auth '{auth}' for Azure MySQL. Use Microsoft Entra (MFA), "

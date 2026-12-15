@@ -63,6 +63,7 @@ def _run_job_dict(job: Dict[str, Any]) -> Dict[str, Any]:
 
     hist_log: Any = lambda _m: None
     progress_callback: Any = None
+    # Scheduled/headless runs still update run_history.json (no Tk required).
     if make_agent_ops_hooks is not None:
         hist_log, progress_callback = make_agent_ops_hooks(job)
 
@@ -179,7 +180,7 @@ def _register_tools(mcp: Any) -> None:
 
             job = _prepare_job(raw)
             report = {"valid": True, "issues": [], "warnings": []}
-
+        # ToDO: % of the job to run has issue
         if async_run or not wait_for_completion:
             payload = start_agent_migration(
                 job,
@@ -489,6 +490,8 @@ def _register_tools(mcp: Any) -> None:
         export_brief: bool = False,
         resume_from_result_path: str = "",
         allow_drop_existing: bool = False,
+        schema_validation: bool = True,
+        data_validation: bool = True,
     ) -> str:
         """
         Local agent pilot: org defaults + env profile + validate → async run.
@@ -506,6 +509,8 @@ def _register_tools(mcp: Any) -> None:
                 export_brief=export_brief,
                 resume_from_result_path=resume_from_result_path,
                 allow_drop_existing=allow_drop_existing,
+                schema_validation=schema_validation,
+                data_validation=data_validation,
                 run_job=_run_job_dict,
             )
         )
@@ -559,6 +564,43 @@ def _register_tools(mcp: Any) -> None:
         from azure_migration_tool.src.orchestration.mcp_help import build_mcp_help_payload
 
         return _json_dumps(build_mcp_help_payload())
+
+    @mcp.tool()
+    def amt_run_schema_validation(result_path: str, job_path: str = "") -> str:
+        """
+        Compare source vs restored target schema after a pipeline run.
+        Writes reports under worker_jobs/<job_id>/validation/schema/ and updates result JSON.
+        """
+        from azure_migration_tool.src.orchestration.agent_validation import (
+            run_validation_from_result_path,
+        )
+
+        return _json_dumps(
+            run_validation_from_result_path(
+                result_path,
+                schema=True,
+                data=False,
+                job_path=job_path,
+            )
+        )
+
+    @mcp.tool()
+    def amt_run_data_validation(result_path: str, job_path: str = "") -> str:
+        """
+        Row-count validation after restore. Artifacts: worker_jobs/<job_id>/validation/data/.
+        """
+        from azure_migration_tool.src.orchestration.agent_validation import (
+            run_validation_from_result_path,
+        )
+
+        return _json_dumps(
+            run_validation_from_result_path(
+                result_path,
+                schema=False,
+                data=True,
+                job_path=job_path,
+            )
+        )
 
     @mcp.tool()
     def amt_prepare_job_payload(job_json: str) -> str:

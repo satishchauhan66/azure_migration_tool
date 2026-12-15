@@ -15,12 +15,18 @@ from typing import Any, Dict, List, Optional
 try:
     from gui.tabs.backup_restore_tab import _compact_dialog_error
     from gui.utils.agent_ops_progress import enrich_step_state, format_step_chips
-    from gui.utils.run_history import clear_run_history, load_run_history, summarize_history
+    from gui.utils.run_history import (
+        clear_run_history,
+        display_log_lines,
+        load_run_history,
+        summarize_history,
+    )
 except ImportError:
     from azure_migration_tool.gui.tabs.backup_restore_tab import _compact_dialog_error
     from azure_migration_tool.gui.utils.agent_ops_progress import enrich_step_state, format_step_chips
     from azure_migration_tool.gui.utils.run_history import (
         clear_run_history,
+        display_log_lines,
         load_run_history,
         summarize_history,
     )
@@ -169,7 +175,13 @@ class AgentOpsDashboardTab:
         self._step_bars: Dict[str, ttk.Progressbar] = {}
         self._step_bar_vars: Dict[str, tk.DoubleVar] = {}
         self._step_labels: Dict[str, tk.StringVar] = {}
-        for key, title in (("backup", "Backup"), ("upload", "Upload"), ("restore", "Restore")):
+        for key, title in (
+            ("backup", "Backup"),
+            ("upload", "Upload"),
+            ("restore", "Restore"),
+            ("schema_validation", "Schema"),
+            ("data_validation", "Data"),
+        ):
             row = ttk.Frame(steps)
             row.pack(fill=tk.X, pady=2)
             ttk.Label(row, text=title, width=8).pack(side=tk.LEFT)
@@ -206,6 +218,9 @@ class AgentOpsDashboardTab:
             side=tk.LEFT, padx=(0, 6)
         )
         ttk.Button(btn_row, text="Open project folder", command=self._open_project, width=18).pack(
+            side=tk.LEFT, padx=6
+        )
+        ttk.Button(btn_row, text="Open run log tree", command=self._open_run_tree, width=16).pack(
             side=tk.LEFT, padx=6
         )
         ttk.Button(btn_row, text="Export migration brief…", command=self._export_brief, width=20).pack(
@@ -346,7 +361,7 @@ class AgentOpsDashboardTab:
         self._update_log_tail(row, scroll=False)
 
     def _effective_step_state(self, row: Dict[str, Any]) -> Dict[str, Any]:
-        return enrich_step_state(row.get("step_state"), list(row.get("log_lines") or []))
+        return enrich_step_state(row.get("step_state"), display_log_lines(row))
 
     def refresh(self, *, reload_detail: bool = True) -> None:
         sel = list(self.tree.selection())
@@ -463,7 +478,7 @@ class AgentOpsDashboardTab:
             return True
 
     def _update_log_tail(self, row: Dict[str, Any], *, scroll: bool = True) -> None:
-        lines = list(row.get("log_lines") or [])
+        lines = display_log_lines(row)
         err = (row.get("error_preview") or "").strip()
         self.error_preview_var.set(f"Last error: {err}" if err else "")
         follow_tail = scroll or self._log_view_at_bottom()
@@ -474,11 +489,18 @@ class AgentOpsDashboardTab:
             except tk.TclError:
                 saved_view = None
 
-        body = (
-            "\n".join(lines)
-            if lines
-            else "(no live log yet — job output appears here while running)\n"
-        )
+        if lines:
+            body = "\n".join(lines)
+        elif self._row_is_live(row):
+            body = "(waiting for log output — lines appear here while the job runs)\n"
+        else:
+            tree = (row.get("run_tree_path") or "").strip()
+            hint = f"{tree}/logs/pipeline.log" if tree else "project worker_jobs/<job_id>/logs/pipeline.log"
+            body = (
+                "(no log lines stored for this run — click Refresh, or open\n"
+                f" {hint}\n"
+                " Scheduled summary lines are in scheduled_migration.log.)\n"
+            )
 
         self.log_text.config(state=tk.NORMAL)
         self.log_text.delete("1.0", tk.END)
@@ -750,6 +772,28 @@ class AgentOpsDashboardTab:
                 path = str(Path(rp).parent)
         if not path or not Path(path).exists():
             messagebox.showerror("Run history", "Project folder not found.")
+            return
+        try:
+            subprocess.Popen(["explorer", path])
+        except OSError as exc:
+            messagebox.showerror("Run history", _compact_dialog_error(str(exc)))
+
+    def _open_run_tree(self) -> None:
+        row = self._selected_row()
+        if not row:
+            messagebox.showinfo("Run history", "Select a run first.")
+            return
+        path = (row.get("run_tree_path") or "").strip()
+        if not path:
+            jid = (row.get("job_id") or "").strip()
+            proj = (row.get("project_path") or "").strip()
+            if jid and proj:
+                path = str(Path(proj) / "worker_jobs" / jid)
+        if not path or not Path(path).exists():
+            messagebox.showerror(
+                "Run history",
+                "Run log tree not found (expected worker_jobs/<job_id>/).",
+            )
             return
         try:
             subprocess.Popen(["explorer", path])

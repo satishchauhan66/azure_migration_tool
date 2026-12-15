@@ -168,6 +168,11 @@ token.json
 *.token
 access_tokens/
 
+# MCP / agent local state (job JSON, server names, paths)
+_mcp_prepare_args.json
+**/mcp_agent_*.json
+**/mcp_agent_events.jsonl
+
 # MSAL / Azure auth cache (if created in repo or cwd)
 .azure_token_cache.json
 .azure_token_cache_token.json
@@ -178,6 +183,8 @@ msal_cache.json
 
 # App profile dir (servers, passwords, saved DB targets) — live copy is ~/.azure_migration_tool/
 .azure_migration_tool/
+**/scheduled_migration.json
+**/scheduled_migration.log
 **/saved_database_inventory.json
 **/input_history.json
 **/prerequisite_profiles.json
