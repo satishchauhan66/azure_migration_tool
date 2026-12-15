@@ -29,6 +29,8 @@ on:
 jobs:
   build-windows:
     runs-on: windows-latest
+    # Signing secrets can live here (recommended) or at repository level — same names.
+    environment: windows-code-signing
     permissions:
       contents: write  # required to create releases and tags
     steps:

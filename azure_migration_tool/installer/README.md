@@ -82,22 +82,29 @@ You must have **NSIS** installed (e.g. from https://nsis.sourceforge.io/ or `cho
 
 ## Code signing (SmartScreen / Publisher name)
 
-Unsigned setups show **Publisher: Unknown** and SmartScreen “not commonly downloaded.” CI can sign releases when GitHub **repository secrets** are set:
+Unsigned setups show **Publisher: Unknown** and SmartScreen “not commonly downloaded.” CI signs when these GitHub secrets exist (names must match exactly):
 
 | Secret | Value |
 |--------|--------|
-| `WINDOWS_SIGNING_CERT_BASE64` | Base64 of your `.pfx` code-signing certificate |
-| `WINDOWS_SIGNING_CERT_PASSWORD` | PFX password (leave empty in GitHub if none) |
+| `WINDOWS_SIGNING_CERT_BASE64` | Base64 of your `.pfx` (includes private key) |
+| `WINDOWS_SIGNING_CERT_PASSWORD` | PFX password you chose when exporting |
 
-Create the base64 locally (PowerShell):
+**Not the Trusted Root CA store.** You need a **code-signing** cert in **Personal (My)** — usually issued by a public CA (OV/EV), or a corporate cert with an **exportable** private key. CA roots in “Trusted Root Certification Authorities” cannot sign your app.
+
+### Export from your PC → GitHub Environment
+
+On the machine where the cert is installed:
 
 ```powershell
-[Convert]::ToBase64String([IO.File]::ReadAllBytes("C:\path\to\codesign.pfx")) | Set-Clipboard
+cd azure_migration_tool
+.\installer\prepare_github_signing_secret.ps1
 ```
 
-GitHub: **Settings → Secrets and variables → Actions → New repository secret**.
+The script lists certs in `CurrentUser\My` (then `LocalMachine\My`), exports a `.pfx`, writes base64 + password under `installer/.signing-secrets-local/` (git-ignored), and prints GitHub steps.
 
-The workflow [`.github/workflows/build.yml`](../../.github/workflows/build.yml) runs `installer\sign_windows_artifacts.ps1` after the app exe is built (before NSIS) and again on the setup exe. If secrets are missing, signing is skipped and builds behave as before.
+In GitHub: **Settings → Environments → `windows-code-signing`** (created automatically on first workflow run if missing) → **Environment secrets** → add the two names above. The workflow [`.github/workflows/build.yml`](../../.github/workflows/build.yml) uses `environment: windows-code-signing`. Repository-level secrets work too if you prefer not to use Environments.
+
+The workflow runs `installer\sign_windows_artifacts.ps1` after the app exe is built (before NSIS) and again on the setup exe. If secrets are missing, signing is skipped and builds behave as before.
 
 Local signing (same env vars):
 

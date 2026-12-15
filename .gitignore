@@ -28,6 +28,7 @@ wheels/
 *.manifest
 *.spec
 # Installer: keep scripts and NSIS; ignore bundled downloads (large)
+azure_migration_tool/installer/.signing-secrets-local/
 azure_migration_tool/installer/java/
 azure_migration_tool/installer/odbc/*.msi
 azure_migration_tool/installer/azurecli/*.msi
