@@ -3013,7 +3013,7 @@ class BackupRestoreTab:
     def _run_azure_cli_sign_in(
         self,
         *,
-        use_device_code: bool,
+        use_device_code: bool = False,
         relogin: bool = False,
         log_widget: Optional[Any] = None,
     ) -> None:

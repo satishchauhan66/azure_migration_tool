@@ -170,10 +170,6 @@ class AzureBlobBrowser(tk.Toplevel):
             label="Refresh sign-in (az logout + login)",
             command=self._on_refresh_sign_in_clicked,
         )
-        self._auth_menu.add_command(
-            label="Sign in with device code",
-            command=self._on_sign_in_device_code_clicked,
-        )
         self._auth_toggle_btn.bind("<Button-3>", self._on_auth_button_right_click)
         self._auth_busy = False
 
@@ -375,7 +371,9 @@ class AzureBlobBrowser(tk.Toplevel):
                 except ImportError:
                     from azure_migration_tool.gui.utils.azure_arm_auth import refresh_azure_sign_in
                 self._credential = None
-                ok = refresh_azure_sign_in(lambda m: self.after(0, lambda msg=m: self._set_status(msg[:200])))
+                ok = refresh_azure_sign_in(
+                    lambda m: self.after(0, lambda msg=m: self._set_status(msg[:200])),
+                )
             except Exception as exc:
                 ok = False
                 err = str(exc)
@@ -397,36 +395,18 @@ class AzureBlobBrowser(tk.Toplevel):
         threading.Thread(target=run, daemon=True).start()
 
     def _on_sign_in_clicked(self) -> None:
-        self._run_scoped_az_sign_in(use_device_code=False)
+        self._run_scoped_az_sign_in()
 
-    def _on_sign_in_device_code_clicked(self) -> None:
-        if self._auth_busy:
-            return
-        self._run_scoped_az_sign_in(use_device_code=True)
-
-    def _run_scoped_az_sign_in(self, *, use_device_code: bool) -> None:
+    def _run_scoped_az_sign_in(self) -> None:
         if self._auth_busy:
             return
         self._auth_busy = True
         self._set_auth_toggle_enabled(False)
         self.signed_in_var.set("Signing in...")
-        if use_device_code:
-            self._set_status("az logout, then az login --use-device-code (see message box).")
-        else:
-            self._set_status("az logout, then az login — complete sign-in in the browser window.")
+        self._set_status("az logout, then az login --scope — complete sign-in in the PowerShell window.")
 
         def log_status(msg: str) -> None:
             self.after(0, lambda m=msg: self._set_status(m[:200]))
-
-        def on_device_code(hint: str) -> None:
-            self.after(
-                0,
-                lambda h=hint: messagebox.showinfo(
-                    "Azure device sign-in",
-                    "Complete sign-in in your browser:\n\n" + h,
-                    parent=self,
-                ),
-            )
 
         def run() -> None:
             try:
@@ -436,12 +416,7 @@ class AzureBlobBrowser(tk.Toplevel):
                     from azure_migration_tool.gui.utils.azure_arm_auth import sign_in_azure
                 clear_azure_credential_cache()
                 self._credential = None
-                ok = sign_in_azure(
-                    log_status,
-                    force=True,
-                    use_device_code=use_device_code,
-                    on_device_code=on_device_code if use_device_code else None,
-                )
+                ok = sign_in_azure(log_status, force=True)
             except Exception as exc:
                 ok = False
                 err = str(exc)
@@ -490,8 +465,23 @@ class AzureBlobBrowser(tk.Toplevel):
         def log_status(msg: str) -> None:
             self.after(0, lambda m=msg: self._set_status(m[:200]))
 
+        if not self._azure_cli_logged_in():
+            def _prompt_sign_in() -> None:
+                self._set_auth_toggle_enabled(True)
+                self._update_auth_toggle_button()
+                self.signed_in_var.set("Not signed in to Azure CLI")
+                self._set_status(
+                    "Click Sign in to Azure (az logout + az login in PowerShell), then Load subscriptions."
+                )
+
+            self.after(0, _prompt_sign_in)
+            return
+
         try:
-            self._credential, arm_err = ensure_arm_credential(log_status)
+            self._credential, arm_err = ensure_arm_credential(
+                log_status,
+                auto_sign_in=False,
+            )
             if arm_err or self._credential is None:
                 self.after(0, lambda msg=arm_err or "Sign-in failed": self._on_list_subscriptions_failed(msg))
                 return

@@ -65,14 +65,25 @@ def clear_all_azure_auth_caches() -> None:
         clear_azcopy_entra_session()
 
 
-def refresh_azure_sign_in(log: Optional[Callable[[str], None]] = None) -> bool:
+def refresh_azure_sign_in(
+    log: Optional[Callable[[str], None]] = None,
+    *,
+    on_device_code: Optional[Callable[[str], None]] = None,
+    use_device_code: Optional[bool] = None,
+) -> bool:
     """``az logout`` then scoped ``az login``; clears in-app token caches."""
     clear_all_azure_auth_caches()
     try:
         from azure_migration_tool.src.utils.azcopy_utils import run_az_logout_and_login
     except ImportError:
         from src.utils.azcopy_utils import run_az_logout_and_login
-    return bool(run_az_logout_and_login(log))
+    return bool(
+        run_az_logout_and_login(
+            log,
+            use_device_code=use_device_code,
+            on_device_code=on_device_code,
+        )
+    )
 
 
 def azure_cli_logged_in() -> bool:
@@ -117,6 +128,9 @@ def ensure_arm_credential(
     log: Optional[Callable[[str], None]] = None,
     *,
     allow_refresh: bool = True,
+    auto_sign_in: bool = True,
+    on_device_code: Optional[Callable[[str], None]] = None,
+    use_device_code: Optional[bool] = None,
 ) -> Tuple[Optional[Any], Optional[str]]:
     """
     Return (credential, error). Signs in or refreshes when CLI session is missing or ARM token is stale.
@@ -124,16 +138,30 @@ def ensure_arm_credential(
     _log = log or (lambda _m: None)
 
     if not azure_cli_logged_in():
+        if not auto_sign_in:
+            return (
+                None,
+                "Azure CLI is not signed in. Click Sign in to Azure (az logout + az login).",
+            )
         _log("Azure CLI is not signed in — opening sign-in…")
-        if not sign_in_azure(_log, force=True):
+        if not sign_in_azure(
+            _log,
+            force=True,
+            use_device_code=use_device_code,
+            on_device_code=on_device_code,
+        ):
             return None, "Azure sign-in did not complete."
         clear_all_azure_auth_caches()
 
     cred = _get_shared_credential(_log)
     err = probe_arm_token(cred)
     if err and allow_refresh and azure_auth_error_needs_refresh(err):
-        _log("Refreshing Azure sign-in (complete MFA in the browser if prompted)…")
-        if refresh_azure_sign_in(_log):
+        _log("Refreshing Azure sign-in (complete MFA if prompted)…")
+        if refresh_azure_sign_in(
+            _log,
+            on_device_code=on_device_code,
+            use_device_code=use_device_code,
+        ):
             clear_all_azure_auth_caches()
             cred = _get_shared_credential(_log)
             err = probe_arm_token(cred)
@@ -144,9 +172,18 @@ def ensure_arm_credential(
 
 def fetch_arm_subscriptions(
     log: Optional[Callable[[str], None]] = None,
+    *,
+    auto_sign_in: bool = True,
+    on_device_code: Optional[Callable[[str], None]] = None,
+    use_device_code: Optional[bool] = None,
 ) -> Tuple[List[Dict[str, str]], Optional[str]]:
     """Sign in / refresh as needed, then list subscriptions via ARM."""
-    cred, err = ensure_arm_credential(log)
+    cred, err = ensure_arm_credential(
+        log,
+        auto_sign_in=auto_sign_in,
+        on_device_code=on_device_code,
+        use_device_code=use_device_code,
+    )
     if err or cred is None:
         return [], err or "Could not acquire Azure credentials."
     try:
@@ -157,9 +194,14 @@ def fetch_arm_subscriptions(
     if list_err and azure_auth_error_needs_refresh(list_err):
         if log:
             log("Subscription list failed — refreshing sign-in and retrying…")
-        if refresh_azure_sign_in(log):
+        if refresh_azure_sign_in(log, on_device_code=on_device_code, use_device_code=use_device_code):
             clear_all_azure_auth_caches()
-            cred, err = ensure_arm_credential(log, allow_refresh=False)
+            cred, err = ensure_arm_credential(
+                log,
+                allow_refresh=False,
+                on_device_code=on_device_code,
+                use_device_code=use_device_code,
+            )
             if err or cred is None:
                 return [], list_err
             rows, list_err = list_subscriptions(cred)
