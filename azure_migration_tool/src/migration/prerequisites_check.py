@@ -21,6 +21,7 @@ T = TypeVar("T")
 ROW_PREREQ_TIMEOUT_SEC = 120
 ROW_PREREQ_FAST_TIMEOUT_SEC = 50
 _BLOB_SQL_PROBE_TIMEOUT_SEC = 90
+_UNC_LIGHT_TIMEOUT_SEC = 10
 _UNC_BACKUP_PROBE_TIMEOUT_SEC = 90
 
 LogFn = Callable[[str], None]
@@ -46,11 +47,27 @@ class PrerequisiteRowResult:
     logs: List[str] = field(default_factory=list)
     timeout_stage: str = ""
 
+    def __post_init__(self) -> None:
+        if self.unc_ok is False and not self.timeout_stage:
+            detail = self.unc_detail or "Could not verify access"
+            self.warnings = [
+                f"Source UNC path: {detail} — backup may fail if SQL Server cannot write to the folder.",
+                *(w for w in self.warnings if w != detail),
+            ]
+
+    @property
+    def unc_status(self) -> str:
+        if self.unc_ok is None or self.timeout_stage:
+            return "—"
+        if not self.unc_ok or (self.unc_detail or "").upper() == "WARN":
+            return "WARN"
+        return "OK"
+
     @property
     def blocked_step(self) -> str:
         if self.timeout_stage:
             return self.timeout_stage.partition(":")[0].removeprefix("Step ")
-        if not self.src_ok or not self.src_backup_ok or self.unc_ok is False:
+        if not self.src_ok or not self.src_backup_ok:
             return "1/3 Backup"
         if not self.src_blob_ok:
             return "2/3 Upload"
@@ -82,8 +99,6 @@ class PrerequisiteRowResult:
             failures.append(
                 f"1/3 Backup: BACKUP DATABASE permission — {self.src_backup_detail or 'denied'}"
             )
-        if self.unc_ok is False:
-            failures.append(f"1/3 Backup: source UNC path — {self.unc_detail or 'not reachable by SQL'}")
         if not self.src_blob_ok:
             failures.append(f"2/3 Upload: workstation → Blob — {self.src_blob_detail or 'failed'}")
         if not self.dest_ok:
@@ -841,27 +856,29 @@ def run_row_prerequisites(row: Dict[str, Any], log: Optional[LogFn] = None) -> P
     backup_path = (
         str(row.get("backup_unc_path") or row.get("local_backup_path") or row.get("backup_path") or "").strip()
     )
-    if skip_unc:
-        inner("Fast check: skipping UNC BACKUP write probe.")
-        unc_ok, unc_detail, unc_warnings = test_src_sql_unc_light(
-            str(row.get("src_server") or ""),
-            str(row.get("src_auth") or "windows"),
-            str(row.get("src_user") or ""),
-            row.get("src_password"),
-            backup_path,
-            inner,
-        )
-    else:
-        unc_ok, unc_detail, unc_warnings = test_src_sql_unc(
-            str(row.get("src_server") or ""),
-            str(row.get("src_db") or ""),
-            str(row.get("src_auth") or "windows"),
-            str(row.get("src_user") or ""),
-            row.get("src_password"),
-            backup_path,
-            inner,
-        )
-    warnings.extend(unc_warnings)
+    unc_args = dict(
+        server=str(row.get("src_server") or ""),
+        auth=str(row.get("src_auth") or "windows"),
+        user=str(row.get("src_user") or ""),
+        password=row.get("src_password"),
+        unc_path=backup_path,
+        log=inner,
+    )
+    try:
+        if skip_unc:
+            inner("Fast check: skipping UNC BACKUP write probe.")
+            outcome = _run_with_timeout(_UNC_LIGHT_TIMEOUT_SEC, test_src_sql_unc_light, **unc_args)
+            if outcome is None:
+                raise TimeoutError("UNC folder check timed out")
+            unc_ok, unc_detail, unc_warnings = outcome
+        else:
+            unc_ok, unc_detail, unc_warnings = test_src_sql_unc(
+                database=str(row.get("src_db") or ""), **unc_args
+            )
+        warnings.extend(unc_warnings)
+    except Exception as ex:
+        # UNC is advisory; still run the required upload and restore checks.
+        unc_ok, unc_detail = False, redact_sensitive_text(str(ex))[:400]
 
     inner("Step 3/3 Restore: destination SQL connection")
     dest_ok, dest_msg, dest_warnings, dest_db_exists = test_dest_server(

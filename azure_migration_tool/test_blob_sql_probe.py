@@ -114,6 +114,35 @@ class TestMigrationPreflight(unittest.TestCase):
         self.service.get_container_client.assert_not_called()
         self.conn.close.assert_called()
 
+    def test_unc_failure_is_advisory_in_fast_and_full_checks(self):
+        self.cursor.execute.side_effect = pyodbc.Error(MEDIA_ERROR)
+        for fast, probe in ((True, "test_src_sql_unc_light"), (False, "test_src_sql_unc")):
+            with self.subTest(fast=fast), patch.object(checks, probe) as check_unc:
+                check_unc.return_value = (False, "Share unavailable", ["Share unavailable"])
+                result = checks.run_row_prerequisites(dict(self.row, _skip_unc_probe=fast))
+                self.assertTrue(result.passed, result.logs)
+                self.assertEqual(result.blocked_step, "")
+                self.assertEqual(result.unc_status, "WARN")
+                summary = "\n".join(result.summary_block_lines())
+                self.assertIn("Warnings", summary)
+                self.assertIn("Source UNC path: Share unavailable", summary)
+                self.assertNotIn("migration blocked", summary)
+
+    def test_unc_timeout_does_not_hide_restore_failure(self):
+        checks.test_src_sql_unc_light.side_effect = TimeoutError("Share timeout")
+        self.cursor.execute.side_effect = pyodbc.Error("Cannot open backup device (3201)")
+        result = checks.run_row_prerequisites(self.row)
+        self.assertEqual(result.unc_status, "WARN")
+        self.assertEqual(result.blocked_step, "3/3 Restore")
+        self.assertFalse(result.passed)
+
+    def test_unc_warning_does_not_bypass_backup_permission(self):
+        result = checks.PrerequisiteRowResult(
+            "Example", True, True, True, True, src_backup_ok=False, unc_ok=False
+        )
+        self.assertEqual(result.unc_status, "WARN")
+        self.assertEqual(result.blocked_step, "1/3 Backup")
+
     def test_upload_failure_skips_sql_read_and_cleanup(self):
         self.blob.upload_blob.side_effect = PermissionError("write denied")
         result = checks.run_row_prerequisites(self.row)

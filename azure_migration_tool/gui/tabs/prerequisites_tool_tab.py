@@ -277,14 +277,7 @@ class PrerequisitesToolTab:
                 dest_st = "OK"
             sb = "OK" if res.src_blob_ok else "FAIL"
             db = "SKIP" if res.dest_blob_ok is None else ("OK" if res.dest_blob_ok else "FAIL")
-            if res.unc_ok is None:
-                unc_st = "—"
-            elif res.unc_ok and str(res.unc_detail or "").upper() == "WARN":
-                unc_st = "WARN"
-            elif res.unc_ok:
-                unc_st = "OK"
-            else:
-                unc_st = "FAIL"
+            unc_st = res.unc_status
             overall = "PASS" if res.passed else f"FAIL: {res.blocked_step}"
             if res.warnings:
                 overall = overall + "*"
@@ -370,11 +363,7 @@ class PrerequisitesToolTab:
                 rec["check_dest_blob"] = (
                     "SKIP" if res.dest_blob_ok is None else ("OK" if res.dest_blob_ok else "FAIL")
                 )
-                rec["check_unc"] = (
-                    "—"
-                    if res.unc_ok is None
-                    else ("OK" if res.unc_ok else "FAIL")
-                )
+                rec["check_unc"] = res.unc_status
                 rec["check_overall"] = "PASS" if res.passed else "FAIL"
                 rec["check_blocked_step"] = res.blocked_step
                 if res.timeout_stage:
