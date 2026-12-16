@@ -55,6 +55,7 @@
 !define AZCOPY_DIR         "azcopy"
 ; MariaDB client + MyDumper (Mydumper tab) - run installer\download_mydumper.ps1
 !define MARIADB_CLIENT_DIR "mariadb_client"
+!define MARIADB_LEGACY_CLIENT_DIR "mariadb_client_legacy"
 !define MYDUMPER_DIR       "mydumper"
 
 ; ---------------------------------------------------------------------------
@@ -81,7 +82,7 @@ Unicode True
 !define MUI_ABORTWARNING
 !define MUI_BRANDINGTEXT "Developed by 66Degrees"
 !define MUI_WELCOMEPAGE_TITLE "Welcome to ${PRODUCT_NAME} Setup"
-!define MUI_WELCOMEPAGE_TEXT "This will install ${PRODUCT_NAME} and optional components.$\r$\n$\r$\nIf a previous version is already installed, Setup will close any running instances, uninstall the old version, then install this version.$\r$\n$\r$\nYou can install for the current user only, or for all users (requires administrator).$\r$\n$\r$\nIncluded: application; AzCopy (blob upload); Azure CLI (az login for blob auth); BCP/SQL Command Line tools (if bundled); MariaDB client and MyDumper tools (if bundled); ODBC Driver 18 (all-users); Java 17 for DB2/JDBC if bundled.$\r$\nThe app exe already contains the DB2 JDBC driver (db2jcc4.jar).$\r$\n$\r$\nClick Next to continue."
+!define MUI_WELCOMEPAGE_TEXT "This will install ${PRODUCT_NAME} and optional components.$\r$\n$\r$\nIf a previous version is already installed, Setup will close any running instances, uninstall the old version, then install this version.$\r$\n$\r$\nYou can install for the current user only, or for all users (requires administrator).$\r$\n$\r$\nIncluded: application; AzCopy (blob upload); Azure CLI (az login for blob auth); BCP/SQL Command Line tools (if bundled); MariaDB clients (10.11 + legacy 10.1 for older MySQL sources) and MyDumper tools (if bundled); ODBC Driver 18 (all-users); Java 17 for DB2/JDBC if bundled.$\r$\nThe app exe already contains the DB2 JDBC driver (db2jcc4.jar).$\r$\n$\r$\nClick Next to continue."
 !define MUI_FINISHPAGE_TITLE "Completing ${PRODUCT_NAME} Setup"
 !define MUI_FINISHPAGE_TEXT "${PRODUCT_NAME} has been installed.$\r$\n$\r$\nPer-user installs may skip machine-wide MSIs (ODBC / Azure CLI); use All users install or install those tools separately if needed.$\r$\n$\r$\nAfter setup, open the app and click Sign in to Azure (uses Azure CLI / browser).$\r$\n$\r$\nDeveloped by 66Degrees."
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${PRODUCT_EXE}"
@@ -180,6 +181,13 @@ Function PublishSharedMigrationTools
   ExecWait '"$WINDIR\System32\robocopy.exe" "$INSTDIR\tools\mariadb_client" "$COMMONAPPDATA\AzureMigrationTool\tools\mariadb_client" /E /IS /IT /R:2 /W:2 /NFL /NDL /NJH /NJS /NC /NS /NP' $0
 publish_skip_maria:
   !endif
+  !ifdef HAVE_MARIADB_LEGACY_CLIENT
+  IfFileExists "$INSTDIR\tools\mariadb_client_legacy\*.*" 0 publish_skip_maria_legacy
+  DetailPrint "Publishing legacy MariaDB client to ProgramData..."
+  CreateDirectory "$COMMONAPPDATA\AzureMigrationTool\tools\mariadb_client_legacy"
+  ExecWait '"$WINDIR\System32\robocopy.exe" "$INSTDIR\tools\mariadb_client_legacy" "$COMMONAPPDATA\AzureMigrationTool\tools\mariadb_client_legacy" /E /IS /IT /R:2 /W:2 /NFL /NDL /NJH /NJS /NC /NS /NP' $0
+publish_skip_maria_legacy:
+  !endif
   !ifdef HAVE_MYDUMPER
   IfFileExists "$INSTDIR\tools\mydumper\mydumper.exe" 0 publish_skip_md
   DetailPrint "Publishing MyDumper to ProgramData..."
@@ -274,6 +282,14 @@ Section "MainSection" SEC01
   SetOutPath "$INSTDIR"
   !endif
 
+  !ifdef HAVE_MARIADB_LEGACY_CLIENT
+  DetailPrint "Installing legacy MariaDB client (mysqldump for MySQL/MariaDB 10.1 sources)..."
+  RMDir /r "$INSTDIR\tools\mariadb_client_legacy"
+  SetOutPath "$INSTDIR\tools"
+  File /r "${MARIADB_LEGACY_CLIENT_DIR}"
+  SetOutPath "$INSTDIR"
+  !endif
+
   !ifdef HAVE_MYDUMPER
   DetailPrint "Installing bundled MyDumper / MyLoader..."
   CreateDirectory "$INSTDIR\tools\mydumper"
@@ -339,6 +355,7 @@ Section "Uninstall"
   Delete "$INSTDIR\tools\azcopy\azcopy.exe"
   RMDir "$INSTDIR\tools\azcopy"
   RMDir /r "$INSTDIR\tools\mariadb_client"
+  RMDir /r "$INSTDIR\tools\mariadb_client_legacy"
   Delete "$INSTDIR\tools\mydumper\mydumper.exe"
   Delete "$INSTDIR\tools\mydumper\myloader.exe"
   Delete "$INSTDIR\tools\mydumper\*.dll"

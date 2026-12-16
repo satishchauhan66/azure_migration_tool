@@ -6,20 +6,63 @@ Server configuration manager for saving and loading server connection details.
 
 import json
 import os
+import shutil
 from pathlib import Path
 from typing import List, Dict, Optional
 import logging
 
 logger = logging.getLogger(__name__)
 
+_LEGACY_CONFIG_DIR = Path.home() / ".azure_migration_tool"
+_MIGRATE_FILENAMES = (
+    "saved_servers.json",
+    "input_history.json",
+    "saved_database_inventory.json",
+    "prerequisite_profiles.json",
+    "prerequisite_blob_presets.json",
+    "scheduled_migration.json",
+)
+
+
+def _resolve_config_dir() -> Path:
+    """Same user settings root as blob/org/environment profiles (APPDATA on Windows)."""
+    if os.name == "nt":
+        base = Path(os.environ.get("APPDATA", os.path.expanduser("~"))) / "AzureMigrationTool"
+    else:
+        base = Path(os.path.expanduser("~")) / ".azure_migration_tool"
+    return base
+
+
+def _migrate_legacy_config_files(target: Path) -> None:
+    legacy = _LEGACY_CONFIG_DIR
+    try:
+        if legacy.resolve() == target.resolve() or not legacy.is_dir():
+            return
+    except OSError:
+        return
+    target.mkdir(parents=True, exist_ok=True)
+    for name in _MIGRATE_FILENAMES:
+        src = legacy / name
+        dst = target / name
+        if not src.is_file() or dst.exists():
+            continue
+        try:
+            shutil.copy2(src, dst)
+            logger.info("Migrated user config %s -> %s", src, dst)
+        except OSError as exc:
+            logger.warning("Could not migrate %s: %s", src, exc)
+
+
 # Configuration file location (in user's app data directory)
-CONFIG_DIR = Path.home() / ".azure_migration_tool"
+CONFIG_DIR = _resolve_config_dir()
 CONFIG_FILE = CONFIG_DIR / "saved_servers.json"
+_migrate_legacy_config_files(CONFIG_DIR)
 
 
 def ensure_config_dir():
     """Ensure the configuration directory exists."""
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    _migrate_legacy_config_files(CONFIG_DIR)
 
 
 def load_saved_servers() -> List[Dict]:
@@ -34,16 +77,40 @@ def load_saved_servers() -> List[Dict]:
     if not CONFIG_FILE.exists():
         return []
     
+    paths_to_read = [CONFIG_FILE]
+    legacy_file = _LEGACY_CONFIG_DIR / "saved_servers.json"
     try:
-        with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
-            servers = json.load(f)
-            # Ensure it's a list
+        if legacy_file.is_file() and legacy_file.resolve() != CONFIG_FILE.resolve():
+            paths_to_read.append(legacy_file)
+    except OSError:
+        pass
+
+    merged: List[Dict] = []
+    seen_keys: set = set()
+    for path in paths_to_read:
+        if not path.exists():
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                servers = json.load(f)
             if not isinstance(servers, list):
-                return []
-            return servers
-    except Exception as e:
-        logger.error(f"Error loading saved servers: {e}")
-        return []
+                continue
+            for srv in servers:
+                if not isinstance(srv, dict):
+                    continue
+                key = (
+                    (srv.get("display_name") or "").strip().casefold(),
+                    (srv.get("server") or "").strip().casefold(),
+                    (srv.get("auth") or "").strip().casefold(),
+                    (srv.get("user") or "").strip().casefold(),
+                )
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                merged.append(srv)
+        except Exception as e:
+            logger.error("Error loading saved servers from %s: %s", path, e)
+    return merged
 
 
 def _normalize_db_type(db_type: Optional[str]) -> str:

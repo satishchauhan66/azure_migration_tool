@@ -20,6 +20,15 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
+$LegacyMariaScript = Join-Path $ScriptDir "download_mariadb_legacy_client.ps1"
+if (Test-Path $LegacyMariaScript) {
+    Write-Host "Ensuring legacy MariaDB client (10.1 mysqldump for older sources)..."
+    & $LegacyMariaScript
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "WARNING: Legacy MariaDB client download failed (migrations from MySQL 10.1 need setup bundle)." -ForegroundColor Yellow
+    }
+}
+
 $SharedMydumper = Ensure-SharedMigrationToolsDir -RelativeDir "mydumper"
 $BuildMydumper = Join-Path $ScriptDir "mydumper"
 $AppMydumper = Join-Path $AppDir "tools\mydumper"

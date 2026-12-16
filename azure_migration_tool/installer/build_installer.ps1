@@ -127,6 +127,21 @@ if (Test-Path $MariaMysql) {
     Write-Host "Warning: MariaDB client not bundled." -ForegroundColor Yellow
 }
 
+$MariaLegacyDump = Join-Path $ScriptDir "mariadb_client_legacy\extracted\mariadb-10.1.48-winx64\bin\mysqldump.exe"
+if (-not (Test-Path $MariaLegacyDump)) {
+    Write-Host "Downloading legacy MariaDB client (10.1 mysqldump for older MySQL sources)..."
+    & (Join-Path $ScriptDir "download_mariadb_legacy_client.ps1")
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "ERROR: Legacy MariaDB client download failed (required in setup for MySQL/MariaDB 10.1 sources)." -ForegroundColor Red
+        Pause-IfError; exit 1
+    }
+}
+if (-not (Test-Path $MariaLegacyDump)) {
+    Write-Host "ERROR: installer\mariadb_client_legacy must contain mysqldump for setup bundling." -ForegroundColor Red
+    Pause-IfError; exit 1
+}
+Write-Host "Legacy MariaDB client present: $MariaLegacyDump"
+
 $MydumperExe = Join-Path $ScriptDir "mydumper\mydumper.exe"
 if (-not (Test-Path $MydumperExe)) {
     Write-Host "Fetching MyDumper tools (optional; requires URL, MSYS2, or pre-placed exes)..."
@@ -234,6 +249,14 @@ if (Test-Path (Join-Path $ScriptDir "java\bin\java.exe")) { $makensisArgs = @("/
 if (Test-Path $BcpMsi) { $makensisArgs = @("/DHAVE_BCP") + $makensisArgs }
 if (Test-Path $AzCopyExe) { $makensisArgs = @("/DHAVE_AZCOPY") + $makensisArgs }
 if (Test-Path $MariaMysql) { $makensisArgs = @("/DHAVE_MARIADB_CLIENT") + $makensisArgs }
+# Legacy client is required whenever the main MariaDB bundle ships (10.1 sources use this at install time).
+if (Test-Path $MariaMysql) {
+    if (-not (Test-Path $MariaLegacyDump)) {
+        Write-Host "ERROR: MariaDB legacy client missing; cannot build setup." -ForegroundColor Red
+        Pause-IfError; exit 1
+    }
+    $makensisArgs = @("/DHAVE_MARIADB_LEGACY_CLIENT") + $makensisArgs
+}
 $MyLoaderExe = Join-Path $ScriptDir "mydumper\myloader.exe"
 if ((Test-Path $MydumperExe) -and (Test-Path $MyLoaderExe)) { $makensisArgs = @("/DHAVE_MYDUMPER") + $makensisArgs }
 Write-Host "Building installer with NSIS..."

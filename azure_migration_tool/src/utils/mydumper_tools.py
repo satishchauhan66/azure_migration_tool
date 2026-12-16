@@ -155,6 +155,18 @@ def find_legacy_mysqldump_exe() -> Optional[str]:
     return None
 
 
+def legacy_mariadb_client_missing_message() -> str:
+    return (
+        f"MariaDB/MySQL 10.1 (or older) sources need mysqldump from MariaDB "
+        f"{MARIADB_LEGACY_CLIENT_VERSION}.\n\n"
+        "This PC does not have the legacy client that ships inside the setup installer.\n"
+        "Install or upgrade using the latest Azure Migration Tool_Setup_*.exe "
+        "(it installs tools\\mariadb_client_legacy automatically).\n\n"
+        f"Expected location after setup: "
+        r"Program Files\Azure Migration Tool\tools\mariadb_client_legacy"
+    )
+
+
 def pick_mysqldump_exe(server_version: Optional[str] = None) -> Optional[str]:
     if server_version and needs_legacy_mysqldump(server_version):
         legacy = find_legacy_mysqldump_exe()
@@ -330,17 +342,21 @@ def find_mysqldump_exe(server_version: Optional[str] = None) -> Optional[str]:
 
 def ensure_legacy_mariadb_client_python(
     log: Optional[Callable[[str], None]] = None,
+    *,
+    allow_download: bool = True,
 ) -> Tuple[bool, str]:
-    """Download MariaDB 10.1 Windows client for dumps from 10.1 / older sources."""
+    """Install MariaDB 10.1 Windows client for dumps from 10.1 / older sources."""
+    if find_legacy_mysqldump_exe():
+        target = get_mariadb_legacy_client_target_dir()
+        return True, f"Legacy client already installed: {target}"
+    if not allow_download:
+        return False, legacy_mariadb_client_missing_message()
     import tempfile
     import urllib.request
     import zipfile
 
     _log = log or (lambda _m: None)
     target = get_mariadb_legacy_client_target_dir()
-    mysqldump_exe = target / "bin" / "mysqldump.exe"
-    if mysqldump_exe.is_file() and mysqldump_exe.stat().st_size > 100_000:
-        return True, f"Legacy client already installed: {target}"
 
     _log(f"Downloading legacy MariaDB client {MARIADB_LEGACY_CLIENT_VERSION}...")
     try:

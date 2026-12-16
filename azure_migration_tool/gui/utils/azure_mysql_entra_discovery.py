@@ -191,6 +191,52 @@ def _azure_cli_upn() -> str:
         return ""
 
 
+def mysql_login_for_entra_identity(
+    user: str,
+    configured: List[str],
+    *,
+    cli_upn: str = "",
+) -> str:
+    """
+  Map what the user typed (usually work email) to the MySQL ``USER`` name on the server.
+
+  Group-based Entra admins require the **group** login from Azure AD admin settings,
+  not the member's personal UPN, even though the MFA token is for the user.
+  """
+    u = (user or "").strip()
+    if not u:
+        return u
+    if "@" not in u:
+        return u
+
+    cfg = [c.strip() for c in configured if (c or "").strip()]
+    if not cfg:
+        return u
+
+    lower = u.casefold()
+    for name in cfg:
+        if name.casefold() == lower:
+            return name
+
+    group_logins = [n for n in cfg if "@" not in n]
+    user_logins = [n for n in cfg if "@" in n]
+
+    if group_logins and not user_logins:
+        return group_logins[0]
+    if len(cfg) == 1:
+        return cfg[0]
+
+    cli = (cli_upn or "").strip()
+    if cli:
+        for name in cfg:
+            if name.casefold() == cli.casefold():
+                return name
+        if group_logins:
+            return group_logins[0]
+
+    return u
+
+
 def pick_mysql_entra_login_name(
     user: str,
     host: str = "",
@@ -204,7 +250,8 @@ def pick_mysql_entra_login_name(
 
     For group-based Entra admins, members must connect with the **group login name**
     from Azure (not their personal UPN). This function loads that name from Azure when
-    the field is empty or holds a Windows short name.
+    the field is empty, holds a Windows short name, or holds a work email that must map
+    to a group admin on the server.
     """
     try:
         from gui.utils.mysql_connection import _looks_like_windows_sam_name
@@ -212,10 +259,6 @@ def pick_mysql_entra_login_name(
         from azure_migration_tool.gui.utils.mysql_connection import _looks_like_windows_sam_name
 
     u = (user or "").strip()
-    if "@" in u:
-        return u
-    if u and not _looks_like_windows_sam_name(u):
-        return u
 
     configured = list_entra_admin_logins_from_azure(host)
     for name in _saved_entra_logins_for_host(host):
@@ -230,6 +273,12 @@ def pick_mysql_entra_login_name(
 
     cli_upn = _azure_cli_upn()
 
+    if "@" in u:
+        return mysql_login_for_entra_identity(u, configured, cli_upn=cli_upn)
+
+    if u and not _looks_like_windows_sam_name(u):
+        return u
+
     if configured:
         if cli_upn and cli_upn in configured:
             return cli_upn
@@ -240,12 +289,11 @@ def pick_mysql_entra_login_name(
         return cli_upn
     if u and _looks_like_windows_sam_name(u):
         raise ValueError(
-            f"Microsoft Entra sign-in for MySQL requires your work email (UPN) or the "
-            f"Entra group name on the server, not '{u}'. Run 'az login', or grant this machine "
-            "read access to the MySQL flexible server to auto-discover the Entra admin name."
+            f"Microsoft Entra sign-in for MySQL requires your work email (UPN), not '{u}'. "
+            "Enter your email, click Sign in to Azure, or run 'az login' on this machine."
         )
     raise ValueError(
-        "Microsoft Entra sign-in for MySQL requires a login name. Run 'az login', enter the "
-        "Entra group or UPN configured on the server, or save SQL admin credentials once so "
-        "the tool can read Entra principals from mysql.user."
+        "Microsoft Entra sign-in for MySQL requires your work email (UPN). Click "
+        "'Sign in to Azure' on this screen, or run 'az login' so the tool can discover "
+        "the Entra admin configured on the server. You do not need to know the Entra group name."
     )

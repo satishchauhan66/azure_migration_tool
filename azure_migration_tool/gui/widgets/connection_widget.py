@@ -278,7 +278,8 @@ class ConnectionWidget:
         self._mysql_az_signin_btn.grid(row=0, column=1, padx=(6, 0), sticky=tk.E)
         add_tooltip(
             self._mysql_az_signin_btn,
-            "Run az login, then load the Entra group/UPN configured on this Azure MySQL server.",
+            "Sign in with Azure CLI and discover the MySQL Entra admin for this server "
+            "(you can enter your work email — group names are resolved automatically).",
         )
         self._mysql_az_signin_btn.grid_remove()
         self._auth_row_start = row_start
@@ -676,11 +677,19 @@ class ConnectionWidget:
                 def ui_ok() -> None:
                     self.user_var.set(login)
                     self._update_mysql_az_signin_button()
-                    messagebox.showinfo(
-                        "Azure MySQL Entra",
-                        f"Signed in.\n\nEntra login for this server:\n{login}\n\n"
-                        "Use Azure CLI (az login) authentication or MFA with this login name.",
-                    )
+                    typed = (self.user_var.get() or "").strip()
+                    if typed and "@" in typed and login != typed:
+                        msg = (
+                            f"Signed in.\n\nYou can keep using your email:\n{typed}\n\n"
+                            f"The server MySQL Entra login is:\n{login}\n\n"
+                            "Connect with MFA or Azure CLI — the app uses both automatically."
+                        )
+                    else:
+                        msg = (
+                            f"Signed in.\n\nEntra login for this server:\n{login}\n\n"
+                            "Use Azure CLI (az login) authentication or MFA."
+                        )
+                    messagebox.showinfo("Azure MySQL Entra", msg)
 
                 self.frame.after(0, ui_ok)
             except Exception as exc:
@@ -787,29 +796,29 @@ class ConnectionWidget:
                     below_user=True,
                 )
             elif auth == "azure_cli":
-                self.user_label.config(text="Entra login name:")
+                self.user_label.config(text="Work email (UPN):")
                 self.user_label.grid()
                 self.user_combo.grid()
                 self.password_label.grid_remove()
                 self.password_entry.grid_remove()
                 self._show_auth_hint(
                     (
-                        "Click Sign in to Azure to run az login and load the server Entra "
-                        "group/UPN, or type it if you already know it."
+                        "Enter your work email, then click Sign in to Azure. The app discovers "
+                        "the MySQL Entra login (including group admins) from Azure."
                     ),
                     below_user=True,
                 )
                 self._prefill_mysql_entra_user()
             elif auth in ("entra_mfa", "device_code"):
-                self.user_label.config(text="Entra login name:")
+                self.user_label.config(text="Work email (UPN):")
                 self.user_label.grid()
                 self.user_combo.grid()
                 self.password_label.grid_remove()
                 self.password_entry.grid_remove()
                 self._show_auth_hint(
                     (
-                        "Work email (UPN) or Entra group name exactly as configured on the Azure "
-                        "MySQL server. MFA uses your token as the password."
+                        "Your work email — not the Entra group name. Click Sign in to Azure "
+                        "(or run az login) so the tool can map your email to the server's Entra admin."
                     ),
                     below_user=True,
                 )
@@ -903,15 +912,17 @@ class ConnectionWidget:
                 from gui.utils.mysql_connection import resolve_mysql_entra_upn
             except ImportError:
                 from azure_migration_tool.gui.utils.mysql_connection import resolve_mysql_entra_upn
+            host = (self.server_var.get() or "").strip()
             login = resolve_mysql_entra_upn(
                 user,
-                (self.server_var.get() or "").strip(),
+                host,
                 port=int((self.port_var.get() or "3306").strip() or "3306"),
                 sql_admin_password=(self.password_var.get() or "").strip(),
             )
-            if login != user:
+            # Keep work email in the UI; MySQL may use an Entra group login behind the scenes.
+            if login != user and "@" not in user:
                 self.user_var.set(login)
-            return login
+            return user if "@" in user else login
         except ValueError as exc:
             messagebox.showwarning("Warning", str(exc))
             return None
@@ -1047,6 +1058,12 @@ class ConnectionWidget:
     
     def _on_server_focus_out(self, event=None):
         """Normalize server text when the user leaves the field (trim, strip tcp:/port)."""
+        selection = (self.server_var.get() or "").strip()
+        if selection:
+            cfg = resolve_server_config(selection)
+            if cfg and (cfg.get("server") or "").strip():
+                self._apply_saved_server_config(cfg)
+                return
         if is_mysql_db_type(self.db_type_var.get()) or is_db2_db_type(self.db_type_var.get()):
             raw = (self.server_var.get() or "").strip()
             if raw != (self.server_var.get() or ""):
@@ -1477,7 +1494,8 @@ class ConnectionWidget:
             if auth in MYSQL_ENTRA_AUTHS and _azure_mysql_host(server_host) and not user:
                 messagebox.showwarning(
                     "Warning",
-                    "Entra login name is required (UPN or Entra group name for group admins).",
+                    "Work email (UPN) is required. Use Sign in to Azure if you are not sure "
+                    "how the server Entra admin is configured.",
                 )
                 return
             if auth in ("entra_mfa", "device_code") and not user:
@@ -1508,10 +1526,12 @@ class ConnectionWidget:
         else:
             default_name = f"{server} ({auth})"
         
+        root = self.frame.winfo_toplevel()
         display_name = simpledialog.askstring(
             "Save Server",
             "Enter a name for this server configuration:",
-            initialvalue=default_name
+            initialvalue=default_name,
+            parent=root,
         )
         
         if display_name:
@@ -1528,6 +1548,9 @@ class ConnectionWidget:
             )
             
             if success:
+                saved_cfg = get_server_config(display_name.strip())
+                if saved_cfg:
+                    self._apply_saved_server_config(saved_cfg)
                 self._record_input_history_success()
                 if db_type == "db2":
                     messagebox.showinfo(

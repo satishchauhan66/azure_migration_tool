@@ -89,6 +89,13 @@ jobs:
           pip install -r azure_migration_tool/requirements.txt
           pip install -r azure_migration_tool/requirements-build.txt
 
+      - name: Bundle MariaDB clients (setup installs both; no runtime download)
+        shell: pwsh
+        run: |
+          Set-Location azure_migration_tool
+          .\installer\download_mariadb_client.ps1
+          .\installer\download_mariadb_legacy_client.ps1
+
       - name: Build exe
         run: |
           python azure_migration_tool/build_exe.py --clean

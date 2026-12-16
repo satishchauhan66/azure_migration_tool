@@ -353,6 +353,24 @@ def preflight(
     ok_src, msg_src = test_mysql_endpoint(source)
     lines.append(f"Source: {'OK' if ok_src else 'FAIL'} — {msg_src}")
 
+    legacy_dump_ok = True
+    if ok_src and not (
+        find_mydumper_exe(override=opts.mydumper_exe or None)
+        and find_myloader_exe(override=opts.myloader_exe or None)
+    ):
+        ver_match = re.search(r"Server version:\s*(\S+)", msg_src)
+        src_ver = ver_match.group(1) if ver_match else get_server_version(source)
+        if src_ver and needs_legacy_mysqldump(src_ver):
+            legacy_exe = find_legacy_mysqldump_exe()
+            if legacy_exe:
+                lines.append(f"Legacy mysqldump (source < 10.2): {legacy_exe}")
+            else:
+                legacy_dump_ok = False
+                lines.append(
+                    "Legacy mysqldump: MISSING — required for MariaDB/MySQL 10.1 sources. "
+                    "Use the full setup installer (includes MariaDB 10.1.48 client), not a download at migration time."
+                )
+
     ok_tgt = True
     if test_target and target is not None:
         tgt_auth = (target.auth or "sql").strip().lower()
@@ -371,7 +389,13 @@ def preflight(
             )
 
     tools_ok = migration_engine_ready()
-    return tools_ok and ok_src and (not test_target or target is None or ok_tgt), lines
+    return (
+        tools_ok
+        and legacy_dump_ok
+        and ok_src
+        and (not test_target or target is None or ok_tgt),
+        lines,
+    )
 
 
 def _build_mydumper_cmd(
@@ -862,10 +886,8 @@ def run_mysqldump(
     if version:
         log(f"Source server version: {version}")
     if version and needs_legacy_mysqldump(version) and not find_legacy_mysqldump_exe():
-        log("Installing legacy MariaDB client for this server version…")
-        ok, msg = ensure_legacy_mariadb_client_python(log=log)
-        if not ok:
-            raise RuntimeError(msg)
+        _, msg = ensure_legacy_mariadb_client_python(log=log, allow_download=False)
+        raise RuntimeError(msg)
     exe = pick_mysqldump_exe(version or None)
     if not exe:
         raise RuntimeError(install_instructions())

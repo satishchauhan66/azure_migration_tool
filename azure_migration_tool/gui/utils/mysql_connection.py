@@ -119,8 +119,9 @@ def materialize_mysql_gui_credentials(
     if not sql_user and (user or "").strip().lower() == "mysqladmin" and password:
         sql_user = (user or "").strip()
         sql_pw = password or ""
+    raw_user = (user or "").strip()
     login_name = resolve_mysql_entra_login_name(
-        user or "",
+        raw_user,
         host,
         sql_admin_user=sql_user,
         sql_admin_password=sql_pw,
@@ -131,9 +132,21 @@ def materialize_mysql_gui_credentials(
     except ImportError:
         from azure_migration_tool.azure_token_cache import get_mysql_aad_access_token
 
-    # Broker / device code login hint: UPN when present, else still acquire token (e.g. az cli).
-    token_hint = login_name if "@" in login_name else ""
-    token = get_mysql_aad_access_token(auth_l, token_hint or login_name, log=log)
+    # Token is always for the signed-in person (UPN); MySQL USER may be an Entra group name.
+    token_upn = raw_user if "@" in raw_user else ""
+    if not token_upn:
+        try:
+            try:
+                from src.utils.azcopy_utils import get_azure_cli_account
+            except ImportError:
+                from azure_migration_tool.src.utils.azcopy_utils import get_azure_cli_account
+
+            token_upn = (get_azure_cli_account().get("user") or "").strip()
+        except Exception:
+            token_upn = ""
+    if not token_upn and "@" in login_name:
+        token_upn = login_name
+    token = get_mysql_aad_access_token(auth_l, token_upn or login_name, log=log)
     return login_name, token, True, "sql"
 
 
@@ -425,9 +438,10 @@ def connect_to_mysql_mariadb(
     extra = ""
     if entra and "access denied" in detail.lower():
         extra = (
-            "\n\nFor Microsoft Entra (MFA), the Email (UPN) field must be your work email "
-            "(for example you@company.com), the same identity configured on the Azure MySQL server. "
-            "A Windows short name is not a valid MySQL user for Entra sign-in."
+            "\n\nFor Microsoft Entra (MFA), enter your work email (UPN), then use "
+            "'Sign in to Azure' or run 'az login' on this machine. The tool resolves the "
+            "correct MySQL login (including Entra group admins) from Azure — you do not "
+            "need to type the Entra group name manually."
         )
     raise RuntimeError("Failed to connect to MySQL/MariaDB.\n" + detail + extra)
 

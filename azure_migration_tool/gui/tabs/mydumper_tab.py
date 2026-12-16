@@ -619,8 +619,13 @@ class MydumperTab:
         user = (target.user or "").strip()
         if auth in MYSQL_ENTRA_AUTHS:
             try:
-                user = resolve_mysql_entra_upn(user)
-                self.dest_user_var.set(user)
+                user = resolve_mysql_entra_upn(
+                    user,
+                    (target.host or "").strip(),
+                    port=int(target.port or 3306),
+                )
+                if "@" not in (target.user or ""):
+                    self.dest_user_var.set(user)
             except ValueError:
                 pass
         mw = self.main_window

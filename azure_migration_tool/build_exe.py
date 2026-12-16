@@ -127,6 +127,70 @@ def ensure_app_ico(app_dir: Path) -> Optional[Path]:
     return ico if ico.exists() else None
 
 
+def ensure_bundled_mariadb_clients(app_dir: Path) -> bool:
+    """Ensure MariaDB 10.11 + 10.1 legacy clients exist for PyInstaller / NSIS (build-time only)."""
+    installer_dir = app_dir / "installer"
+    main_mysql = (
+        installer_dir
+        / "mariadb_client"
+        / "extracted"
+        / "mariadb-10.11.10-winx64"
+        / "bin"
+        / "mysql.exe"
+    )
+    legacy_dump = (
+        installer_dir
+        / "mariadb_client_legacy"
+        / "extracted"
+        / "mariadb-10.1.48-winx64"
+        / "bin"
+        / "mysqldump.exe"
+    )
+    if main_mysql.is_file() and legacy_dump.is_file():
+        print("  [OK] MariaDB clients present for bundle (10.11 + legacy 10.1)")
+        return True
+    if not sys.platform.startswith("win"):
+        print("  [WARN] MariaDB client ZIPs not bundled; run download scripts on Windows before release.")
+        return main_mysql.is_file() or legacy_dump.is_file()
+
+    scripts = (
+        installer_dir / "download_mariadb_client.ps1",
+        installer_dir / "download_mariadb_legacy_client.ps1",
+    )
+    for script in scripts:
+        if not script.is_file():
+            print(f"  [FAIL] Missing {script}")
+            return False
+        print(f"  Running {script.name} (build-time)...")
+        result = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(script),
+            ],
+            cwd=str(installer_dir),
+            capture_output=True,
+            text=True,
+            timeout=900,
+        )
+        if result.returncode != 0:
+            tail = ((result.stdout or "") + "\n" + (result.stderr or "")).strip()[-1500:]
+            print(f"  [FAIL] {script.name} exited {result.returncode}")
+            if tail:
+                print(tail)
+            return False
+
+    ok = main_mysql.is_file() and legacy_dump.is_file()
+    if ok:
+        print("  [OK] MariaDB clients ready (10.11 + legacy 10.1)")
+    else:
+        print("  [FAIL] MariaDB client folders incomplete after download scripts.")
+    return ok
+
+
 def build_pyinstaller(app_dir: Path, console: bool = False) -> bool:
     """Build exe with PyInstaller."""
     
@@ -201,6 +265,25 @@ def build_pyinstaller(app_dir: Path, console: bool = False) -> bool:
             "  [WARN] MariaDB client not bundled — run installer\\download_mariadb_client.ps1 "
             "before build (Mydumper tab / MySQL TLS)."
         )
+
+    legacy_maria_candidates = (
+        app_dir / 'tools' / 'mariadb_client_legacy',
+        app_dir / 'installer' / 'mariadb_client_legacy',
+    )
+    for legacy_dir in legacy_maria_candidates:
+        legacy_dump = (
+            legacy_dir / 'extracted' / 'mariadb-10.1.48-winx64' / 'bin' / 'mysqldump.exe'
+        )
+        if legacy_dump.is_file():
+            datas_list.append((str(legacy_dir), 'tools/mariadb_client_legacy'))
+            print(f"  [OK] Bundling legacy MariaDB client: {legacy_dump}")
+            break
+    else:
+        print(
+            "  [FAIL] Legacy MariaDB 10.1 client not bundled — run "
+            "installer\\download_mariadb_legacy_client.ps1 before release."
+        )
+        return False
 
     # MyDumper / MyLoader — run installer/download_mydumper.ps1 when Windows ZIP URL or exes present
     mydumper_candidates = (
@@ -481,6 +564,14 @@ def main():
         print("\n[FAIL] db2jcc4.jar missing or too small after fetch attempt.")
         print(f"  Expected: {db2_jar}")
         return 1
+
+    print("\nChecking bundled MariaDB clients (setup installs both)...")
+    if sys.platform.startswith("win") and not ensure_bundled_mariadb_clients(app_dir):
+        print("\n[FAIL] MariaDB 10.11 + legacy 10.1 clients are required for release builds.")
+        print("  Run: .\\installer\\download_mariadb_client.ps1")
+        print("       .\\installer\\download_mariadb_legacy_client.ps1")
+        return 1
+
     # Build
     print_header("Building Executable")
     if not build_pyinstaller(app_dir, args.debug):
