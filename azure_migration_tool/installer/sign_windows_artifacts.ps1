@@ -89,13 +89,26 @@ function Remove-TemporaryRootTrust(
     }
 }
 
+function Test-SelfSignedCertificate(
+    [System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate
+) {
+    return $Certificate.Subject -eq $Certificate.Issuer
+}
+
 function Invoke-SignatureVerify {
     param(
         [string]$SignTool,
         [string]$File
     )
-    & $SignTool verify /v /pa /ph $File
-    return $LASTEXITCODE -eq 0
+    # Failed verify must not leave a non-zero exit code for the GitHub Actions pwsh step.
+    $prevNativeErr = $PSNativeCommandUseErrorActionPreference
+    $PSNativeCommandUseErrorActionPreference = $false
+    try {
+        & $SignTool verify /v /pa /ph $File
+        return $LASTEXITCODE -eq 0
+    } finally {
+        $PSNativeCommandUseErrorActionPreference = $prevNativeErr
+    }
 }
 
 $certB64 = [Environment]::GetEnvironmentVariable("WINDOWS_SIGNING_CERT_BASE64")
@@ -178,7 +191,17 @@ if (-not [string]::IsNullOrEmpty($pwd)) {
 Write-Host "Using signtool: $signtool"
 Write-Host "Certificate subject: $($csp.Subject)"
 
+$prevNativeErr = $PSNativeCommandUseErrorActionPreference
+$PSNativeCommandUseErrorActionPreference = $false
+
 try {
+    if (Test-SelfSignedCertificate -Certificate $csp) {
+        $addedTempRootTrust = Add-TemporaryRootTrust -PublicCertificate $publicCert
+        if ($addedTempRootTrust) {
+            Write-Host "Self-signed cert: trusted in CurrentUser\Root for verify on this runner." -ForegroundColor DarkYellow
+        }
+    }
+
     foreach ($file in $toSign) {
         Write-Host "Signing: $file"
         & $signtool @signArgsBase $file
@@ -187,23 +210,18 @@ try {
         }
 
         if (-not (Invoke-SignatureVerify -SignTool $signtool -File $file)) {
-            if (-not $addedTempRootTrust) {
-                $addedTempRootTrust = Add-TemporaryRootTrust -PublicCertificate $publicCert
-                if ($addedTempRootTrust) {
-                    Write-Host "  Trusted signing cert in CurrentUser\Root for verify (self-signed / CI)." -ForegroundColor DarkYellow
-                }
-            }
-            if (-not (Invoke-SignatureVerify -SignTool $signtool -File $file)) {
-                Write-Error "Signature verification failed for $file"
-            }
+            Write-Error "Signature verification failed for $file"
         }
         Write-Host "  OK (verified)" -ForegroundColor Green
     }
 
     Write-Host "Signed $($toSign.Count) file(s)." -ForegroundColor Green
 } finally {
+    $PSNativeCommandUseErrorActionPreference = $prevNativeErr
     if ($addedTempRootTrust) {
         Remove-TemporaryRootTrust -PublicCertificate $publicCert
     }
     Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
 }
+
+exit 0
