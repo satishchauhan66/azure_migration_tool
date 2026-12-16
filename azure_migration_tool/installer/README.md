@@ -82,7 +82,7 @@ You must have **NSIS** installed (e.g. from https://nsis.sourceforge.io/ or `cho
 
 ## Code signing (SmartScreen / Publisher name)
 
-Unsigned setups show **Publisher: Unknown** and SmartScreen “not commonly downloaded.” CI signs when these GitHub secrets exist (names must match exactly):
+Unsigned setups show **Publisher: Unknown** and SmartScreen “not commonly downloaded.” CI signing is **off by default** (`ENABLE_WINDOWS_CODE_SIGNING: 'false'` in [`.github/workflows/build.yml`](../../.github/workflows/build.yml)). To enable: set that env to `'true'`, uncomment `environment: windows-code-signing` on the job, and configure secrets (names must match exactly):
 
 | Secret | Value |
 |--------|--------|

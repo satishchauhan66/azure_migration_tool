@@ -10,6 +10,10 @@
 
 name: Build EXE and Installer
 
+# Windows Authenticode signing (slow + optional). Set to 'true' when secrets are ready.
+env:
+  ENABLE_WINDOWS_CODE_SIGNING: 'false'
+
 on:
   push:
     branches: [main, master]
@@ -29,8 +33,8 @@ on:
 jobs:
   build-windows:
     runs-on: windows-latest
-    # Signing secrets can live here (recommended) or at repository level — same names.
-    environment: windows-code-signing
+    # Uncomment when ENABLE_WINDOWS_CODE_SIGNING is 'true' (environment secrets / approvals).
+    # environment: windows-code-signing
     permissions:
       contents: write  # required to create releases and tags
     steps:
@@ -91,8 +95,9 @@ jobs:
         env:
           PYTHONIOENCODING: utf-8
 
-      # Sign app exe before NSIS bundles it. Requires repo secrets (see installer/README.md).
+      # Sign app exe before NSIS bundles it. Requires ENABLE_WINDOWS_CODE_SIGNING + secrets (installer/README.md).
       - name: Sign application exe
+        if: env.ENABLE_WINDOWS_CODE_SIGNING == 'true'
         shell: pwsh
         env:
           WINDOWS_SIGNING_CERT_BASE64: ${{ secrets.WINDOWS_SIGNING_CERT_BASE64 }}
@@ -134,7 +139,7 @@ jobs:
           }
 
       - name: Sign NSIS setup exe
-        if: steps.installer.outputs.has_installer == 'true'
+        if: env.ENABLE_WINDOWS_CODE_SIGNING == 'true' && steps.installer.outputs.has_installer == 'true'
         shell: pwsh
         env:
           WINDOWS_SIGNING_CERT_BASE64: ${{ secrets.WINDOWS_SIGNING_CERT_BASE64 }}
