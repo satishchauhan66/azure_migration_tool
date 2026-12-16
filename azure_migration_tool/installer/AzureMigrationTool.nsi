@@ -32,7 +32,6 @@
 !define MULTIUSER_INSTALLMODE_INSTDIR_REGISTRY_VALUENAME "InstallPath"
 
 !include "MultiUser.nsh"
-!include "nsExec.nsh"
 
 ; ---------------------------------------------------------------------------
 ; Paths (relative to this script's directory)
@@ -89,9 +88,9 @@ Unicode True
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${PRODUCT_EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT "Run ${PRODUCT_NAME} now"
 
-; Run a console tool without flashing cmd.exe (taskkill, icacls, robocopy, msiexec).
+; NSIS discovers the nsExec plug-in directly. Keep the expanded command a single argument.
 !macro HiddenExecToLog command
-  nsExec::ExecToLog ${command}
+  nsExec::ExecToLog `${command}`
   Pop $0
 !macroend
 
@@ -107,14 +106,14 @@ FunctionEnd
 Function CloseRunningApplication
   DetailPrint "Closing running ${PRODUCT_NAME} processes..."
   ; /F force, /T kill process tree; non-zero when nothing is running — ignore.
-  !insertmacro HiddenExecToLog '"$SYSDIR\taskkill.exe" /F /IM "${PRODUCT_EXE}" /T"'
+  !insertmacro HiddenExecToLog '"$SYSDIR\taskkill.exe" /F /IM "${PRODUCT_EXE}" /T'
   Sleep 1500
 FunctionEnd
 
 ; Same close logic for the uninstaller binary (must be duplicated for un.*).
 Function un.CloseRunningApplication
   DetailPrint "Closing running ${PRODUCT_NAME} processes..."
-  !insertmacro HiddenExecToLog '"$SYSDIR\taskkill.exe" /F /IM "${PRODUCT_EXE}" /T"'
+  !insertmacro HiddenExecToLog '"$SYSDIR\taskkill.exe" /F /IM "${PRODUCT_EXE}" /T'
   Sleep 1500
 FunctionEnd
 
@@ -171,6 +170,15 @@ Function upv_run_currentuser
 upv_run_currentuser_done:
 FunctionEnd
 
+!macro PublishTool folder
+  DetailPrint "Publishing ${folder} to ProgramData..."
+  !insertmacro HiddenExecToLog '"$SYSDIR\robocopy.exe" "$INSTDIR\tools\${folder}" "$APPDATA\AzureMigrationTool\tools\${folder}" /E /R:2 /W:2 /NFL /NDL /NJH /NJS /NC /NS /NP'
+  ${If} $0 == "error"
+  ${OrIf} $0 >= 8
+    DetailPrint "Shared copy of ${folder} failed ($0); local tools remain installed."
+  ${EndIf}
+!macroend
+
 ; Copy migration tools to ProgramData only on all-users (elevated) installs.
 ; Per-user setups keep tools under $INSTDIR\tools (avoids ~100 write errors under ProgramData).
 Function PublishSharedMigrationTools
@@ -178,29 +186,18 @@ Function PublishSharedMigrationTools
     DetailPrint "Per-user install: shared tools stay under the application folder."
     Return
   ${endif}
-  CreateDirectory "$COMMONAPPDATA/AzureMigrationTool/tools"
+  ; In the all-users shell context, $APPDATA resolves to ProgramData.
+  SetShellVarContext all
+  CreateDirectory "$APPDATA\AzureMigrationTool\tools"
   DetailPrint "Preparing ProgramData migration tools (all users)..."
-  !insertmacro HiddenExecToLog '"$WINDIR\System32\icacls.exe" "$COMMONAPPDATA\AzureMigrationTool" /inheritance:e /grant Users:(OI)(CI)M /T"'
   !ifdef HAVE_MARIADB_CLIENT
-  IfFileExists "$INSTDIR/tools/mariadb_client/*.*" 0 publish_skip_maria
-  DetailPrint "Publishing MariaDB client to ProgramData..."
-  CreateDirectory "$COMMONAPPDATA/AzureMigrationTool/tools/mariadb_client"
-  !insertmacro HiddenExecToLog '"$WINDIR\System32\robocopy.exe" "$INSTDIR/tools/mariadb_client" "$COMMONAPPDATA/AzureMigrationTool/tools/mariadb_client" /E /IS /IT /R:2 /W:2 /NFL /NDL /NJH /NJS /NC /NS /NP"'
-publish_skip_maria:
+  !insertmacro PublishTool "${MARIADB_CLIENT_DIR}"
   !endif
   !ifdef HAVE_MARIADB_LEGACY_CLIENT
-  IfFileExists "$INSTDIR/tools/mariadb_client_legacy/*.*" 0 publish_skip_maria_legacy
-  DetailPrint "Publishing legacy MariaDB client to ProgramData..."
-  CreateDirectory "$COMMONAPPDATA/AzureMigrationTool/tools/mariadb_client_legacy"
-  !insertmacro HiddenExecToLog '"$WINDIR\System32\robocopy.exe" "$INSTDIR/tools/mariadb_client_legacy" "$COMMONAPPDATA/AzureMigrationTool/tools/mariadb_client_legacy" /E /IS /IT /R:2 /W:2 /NFL /NDL /NJH /NJS /NC /NS /NP"'
-publish_skip_maria_legacy:
+  !insertmacro PublishTool "${MARIADB_LEGACY_CLIENT_DIR}"
   !endif
   !ifdef HAVE_MYDUMPER
-  IfFileExists "$INSTDIR/tools/mydumper/mydumper.exe" 0 publish_skip_md
-  DetailPrint "Publishing MyDumper to ProgramData..."
-  CreateDirectory "$COMMONAPPDATA/AzureMigrationTool/tools/mydumper"
-  !insertmacro HiddenExecToLog '"$WINDIR\System32\robocopy.exe" "$INSTDIR/tools/mydumper" "$COMMONAPPDATA/AzureMigrationTool/tools/mydumper" /E /IS /IT /R:2 /W:2 /NFL /NDL /NJH /NJS /NC /NS /NP"'
-publish_skip_md:
+  !insertmacro PublishTool "${MYDUMPER_DIR}"
   !endif
 FunctionEnd
 
@@ -266,16 +263,16 @@ Section "MainSection" SEC01
   !endif
 
   !ifdef HAVE_BCP
-  SetOutPath "$INSTDIR/tools"
+  SetOutPath "$INSTDIR\tools"
   File "${BCP_MSI}"
   DetailPrint "Installing SQL Server Command Line Utilities (bcp.exe)..."
-  !insertmacro HiddenExecToLog '"$SYSDIR\msiexec.exe" /i "$INSTDIR/tools/SqlCmdLnUtils.msi" /quiet /norestart'
+  !insertmacro HiddenExecToLog '"$SYSDIR\msiexec.exe" /i "$INSTDIR\tools\SqlCmdLnUtils.msi" /quiet /norestart'
   SetOutPath "$INSTDIR"
   !endif
 
   !ifdef HAVE_AZCOPY
   DetailPrint "Installing bundled AzCopy (blob upload)..."
-  SetOutPath "$INSTDIR/tools/azcopy"
+  SetOutPath "$INSTDIR\tools\azcopy"
   File "${AZCOPY_DIR}\azcopy.exe"
   SetOutPath "$INSTDIR"
   !endif
@@ -283,24 +280,23 @@ Section "MainSection" SEC01
   !ifdef HAVE_MARIADB_CLIENT
   DetailPrint "Installing bundled MariaDB client (MySQL/Mydumper)..."
   ; File /r includes the top-level folder name — SetOutPath must be the parent (not ...\mariadb_client).
-  RMDir /r "$INSTDIR/tools/mariadb_client"
-  SetOutPath "$INSTDIR/tools"
-  File /r "${MARIADB_CLIENT_DIR}"
+  RMDir /r "$INSTDIR\tools\${MARIADB_CLIENT_DIR}"
+  SetOutPath "$INSTDIR\tools"
+  File /r /x mysql-test "${MARIADB_CLIENT_DIR}"
   SetOutPath "$INSTDIR"
   !endif
 
   !ifdef HAVE_MARIADB_LEGACY_CLIENT
   DetailPrint "Installing legacy MariaDB client (mysqldump for MySQL/MariaDB 10.1 sources)..."
-  RMDir /r "$INSTDIR/tools/mariadb_client_legacy"
-  SetOutPath "$INSTDIR/tools"
-  File /r "${MARIADB_LEGACY_CLIENT_DIR}"
+  RMDir /r "$INSTDIR\tools\${MARIADB_LEGACY_CLIENT_DIR}"
+  SetOutPath "$INSTDIR\tools"
+  File /r /x mysql-test "${MARIADB_LEGACY_CLIENT_DIR}"
   SetOutPath "$INSTDIR"
   !endif
 
   !ifdef HAVE_MYDUMPER
   DetailPrint "Installing bundled MyDumper / MyLoader..."
-  CreateDirectory "$INSTDIR/tools/mydumper"
-  SetOutPath "$INSTDIR/tools/mydumper"
+  SetOutPath "$INSTDIR\tools\mydumper"
   File "${MYDUMPER_DIR}\mydumper.exe"
   File "${MYDUMPER_DIR}\myloader.exe"
   File /nonfatal "${MYDUMPER_DIR}\*.dll"
@@ -358,19 +354,20 @@ Section "Uninstall"
   RMDir "$INSTDIR\odbc"
   Delete "$INSTDIR\azurecli\AzureCLI.msi"
   RMDir "$INSTDIR\azurecli"
-  Delete "$INSTDIR/tools/SqlCmdLnUtils.msi"
-  Delete "$INSTDIR/tools/azcopy/azcopy.exe"
-  RMDir "$INSTDIR/tools/azcopy"
-  RMDir /r "$INSTDIR/tools/mariadb_client"
-  RMDir /r "$INSTDIR/tools/mariadb_client_legacy"
-  Delete "$INSTDIR/tools/mydumper/mydumper.exe"
-  Delete "$INSTDIR/tools/mydumper/myloader.exe"
-  Delete "$INSTDIR/tools/mydumper/*.dll"
-  RMDir "$INSTDIR/tools/mydumper"
-  RMDir "$INSTDIR/tools"
+  Delete "$INSTDIR\tools\SqlCmdLnUtils.msi"
+  Delete "$INSTDIR\tools\azcopy\azcopy.exe"
+  RMDir "$INSTDIR\tools\azcopy"
+  RMDir /r "$INSTDIR\tools\${MARIADB_CLIENT_DIR}"
+  RMDir /r "$INSTDIR\tools\${MARIADB_LEGACY_CLIENT_DIR}"
+  Delete "$INSTDIR\tools\mydumper\mydumper.exe"
+  Delete "$INSTDIR\tools\mydumper\myloader.exe"
+  Delete "$INSTDIR\tools\mydumper\*.dll"
+  RMDir "$INSTDIR\tools\mydumper"
+  RMDir "$INSTDIR\tools"
   ${if} $MultiUser.InstallMode == "AllUsers"
-    RMDir /r "$COMMONAPPDATA/AzureMigrationTool/tools"
-    RMDir "$COMMONAPPDATA\AzureMigrationTool"
+    SetShellVarContext all
+    RMDir /r "$APPDATA\AzureMigrationTool\tools"
+    RMDir "$APPDATA\AzureMigrationTool"
   ${endif}
   RMDir /r "$INSTDIR\java"
   RMDir "$INSTDIR"

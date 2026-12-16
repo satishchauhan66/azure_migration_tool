@@ -657,37 +657,6 @@ def test_src_sql_unc(
     return True, detail, warnings
 
 
-def _find_probe_bak_blob(row: Dict[str, Any], log: LogFn) -> Optional[str]:
-    bf = _blob_fields(row)
-    container = (bf["blob_container"] or "").strip()
-    if not container:
-        return None
-    try:
-        from ..backup.local_backup_and_upload import _get_tool_blob_service_client
-    except ImportError:
-        from src.backup.local_backup_and_upload import _get_tool_blob_service_client
-
-    try:
-        client = _get_tool_blob_service_client(
-            blob_auth_mode=_norm_blob_mode(bf["blob_auth_mode"]),
-            blob_connection_string=bf["blob_connection_string"],
-            blob_account_url=bf["blob_account_url"],
-            container=container,
-            log=lambda _m: None,
-            verbose_log=False,
-        )
-        cc = client.get_container_client(container)
-        prefix = (row.get("blob_probe_prefix") or "").strip()
-        for blob in cc.list_blobs(name_starts_with=prefix):
-            name = getattr(blob, "name", "") or ""
-            if name.lower().endswith(".bak"):
-                log(f"Probe blob for SQL read test: {name}")
-                return name
-    except Exception as ex:
-        log(f"Could not list blobs: {ex}")
-    return None
-
-
 def test_sql_blob_access(
     role: str,
     server: str,
@@ -701,8 +670,10 @@ def test_sql_blob_access(
     log: LogFn,
 ) -> tuple[bool, str]:
     try:
+        from ..backup.blob_sql_probe import headeronly_error_means_blob_readable
         from ..restore.restore_from_blob import run_test_blob_headeronly_via_sql_odbc
     except ImportError:
+        from src.backup.blob_sql_probe import headeronly_error_means_blob_readable
         from src.restore.restore_from_blob import run_test_blob_headeronly_via_sql_odbc
 
     bf = _blob_fields(row)
@@ -729,6 +700,8 @@ def test_sql_blob_access(
     diag = (result.get("diagnostic") or "").strip()
     if diag:
         err = f"{err} — {diag[:200]}"
+    if headeronly_error_means_blob_readable(err):
+        return True, f"{role} SQL reached blob storage (tool connectivity probe)."
     return False, err[:400]
 
 
@@ -758,11 +731,30 @@ def test_unc_to_blob(
 
 
 def test_dest_sql_blob(row: Dict[str, Any], log: LogFn) -> tuple[bool, str]:
-    """Destination SQL host can read blob (HEADERONLY on a probe .bak)."""
-    probe = _find_probe_bak_blob(row, log)
-    if not probe:
-        log("[FAIL] No .bak in container — cannot verify destination SQL→blob.")
-        return False, "No .bak in container for SQL blob probe"
+    """Destination SQL host can read blob via tool-owned probe (never a customer .bak)."""
+    try:
+        from ..backup.blob_sql_probe import (
+            TOOL_BLOB_SQL_PROBE_REL_PATH,
+            ensure_tool_blob_sql_probe_uploaded,
+        )
+    except ImportError:
+        from src.backup.blob_sql_probe import (
+            TOOL_BLOB_SQL_PROBE_REL_PATH,
+            ensure_tool_blob_sql_probe_uploaded,
+        )
+
+    bf = _blob_fields(row)
+    probe_row = {**row, **bf}
+    log(
+        "Destination SQL→blob: fixed tool probe "
+        f"({TOOL_BLOB_SQL_PROBE_REL_PATH}) — does not use database backups in the container."
+    )
+    uploaded, up_msg = ensure_tool_blob_sql_probe_uploaded(probe_row, log)
+    if not uploaded:
+        log(
+            f"[WARN] Could not ensure tool probe in blob ({up_msg}). "
+            "HEADERONLY will still run if the probe was uploaded earlier."
+        )
 
     def _headeronly() -> tuple[bool, str]:
         return test_sql_blob_access(
@@ -772,7 +764,7 @@ def test_dest_sql_blob(row: Dict[str, Any], log: LogFn) -> tuple[bool, str]:
             str(row.get("dest_user") or ""),
             row.get("dest_password"),
             row,
-            probe,
+            TOOL_BLOB_SQL_PROBE_REL_PATH,
             target_managed_instance=bool(row.get("dest_managed_instance") or row.get("target_managed_instance")),
             log=log,
         )
