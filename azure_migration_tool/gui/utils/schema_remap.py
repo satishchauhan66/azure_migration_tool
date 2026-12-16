@@ -90,6 +90,8 @@ def resolve_src_dest_table(
     src_is_db2: bool = False,
     src_db_type: str = "",
     default_src_schema: str = "",
+    dest_database: str = "",
+    dest_db_type: str = "",
     remap_enabled: bool = False,
     remap_from: str = "",
     remap_to: str = "dbo",
@@ -162,4 +164,13 @@ def resolve_src_dest_table(
         remap_from=rf,
         remap_to=rt,
     )
+    try:
+        from gui.utils.db_types import is_mysql_db_type
+    except ImportError:
+        from azure_migration_tool.gui.utils.db_types import is_mysql_db_type
+
+    tgt_db = (dest_database or "").strip()
+    if tgt_db and is_mysql_db_type(dest_db_type) and not remap_on:
+        if dest_schema.lower() == src_schema.lower() and tgt_db.lower() != src_schema.lower():
+            dest_schema = tgt_db
     return src_schema, name, dest_schema, dest_name

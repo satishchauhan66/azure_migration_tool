@@ -9,10 +9,11 @@ import subprocess
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 # phase, percent 0–100, bytes_done, bytes_goal (0 if unknown)
 MigrationProgressFn = Callable[[str, float, int, int], None]
@@ -36,8 +37,6 @@ from ..utils.subprocess_utils import popen_silent, run_silent
 
 
 MYSQL_ENTRA_AUTHS = frozenset({"entra_mfa", "azure_cli", "device_code"})
-# Entra pymysql restore: batch payload target (bytes of SQL text per round-trip)
-_PYMYSQL_RESTORE_BATCH_BYTES = 64 * 1024 * 1024
 
 
 @dataclass
@@ -946,43 +945,128 @@ def run_mysqldump(
     return output_dir
 
 
-def _iter_mysql_dump_statements(path: Path):
-    """Yield single SQL statements from a mysqldump file (semicolon outside quotes)."""
-    parts: List[str] = []
+def _delimiter_pos_outside_quotes(text: str, delimiter: str, *, start: int = 0) -> int:
+    """Return index of delimiter at/after start, or -1 if none (respect quotes and -- comments)."""
+    i = start
     in_quote: Optional[str] = None
     escape = False
-    with path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
-        while True:
-            ch = fh.read(1)
-            if not ch:
-                break
-            if escape:
-                parts.append(ch)
-                escape = False
-                continue
+    dlen = len(delimiter)
+    while i < len(text):
+        ch = text[i]
+        if escape:
+            escape = False
+            i += 1
+            continue
+        if in_quote:
             if ch == "\\" and in_quote in ("'", '"'):
                 escape = True
-                parts.append(ch)
-                continue
-            if in_quote:
-                parts.append(ch)
-                if ch == in_quote:
-                    in_quote = None
-                continue
-            if ch in ("'", '"', "`"):
-                in_quote = ch
-                parts.append(ch)
-                continue
-            if ch == ";":
-                stmt = "".join(parts).strip()
-                parts.clear()
+            elif ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            in_quote = ch
+            i += 1
+            continue
+        if ch == "-" and i + 1 < len(text) and text[i + 1] == "-":
+            nl = text.find("\n", i)
+            if nl < 0:
+                return -1
+            i = nl + 1
+            continue
+        if dlen > 0 and text.startswith(delimiter, i):
+            return i
+        i += 1
+    return -1
+
+
+def _iter_mysql_dump_statements(path: Path):
+    """
+    Yield SQL statements from a mysqldump file.
+
+    Honors ``DELIMITER`` lines (required for triggers/routines) and splits only on
+    the active delimiter outside quotes.
+    """
+    delimiter = ";"
+    buf = ""
+
+    with path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+        for line in fh:
+            stripped = line.strip()
+            if not buf.strip() and stripped.upper().startswith("DELIMITER "):
+                parts = stripped.split(None, 1)
+                if len(parts) == 2 and parts[0].upper() == "DELIMITER":
+                    delimiter = parts[1]
+                    continue
+
+            buf += line
+            while True:
+                pos = _delimiter_pos_outside_quotes(buf, delimiter)
+                if pos < 0:
+                    break
+                stmt = buf[:pos].strip()
+                buf = buf[pos + len(delimiter) :].lstrip("\r\n\t ")
                 if stmt:
                     yield stmt
-                continue
-            parts.append(ch)
-    tail = "".join(parts).strip()
-    if tail:
-        yield tail
+
+        tail = buf.strip()
+        if tail:
+            yield tail
+
+
+def remap_mydumper_artifact_database(
+    input_dir: Path,
+    source_db: str,
+    target_db: str,
+    log: Callable[[str], None],
+) -> None:
+    """Rename mydumper output files/metadata when the target database name differs."""
+    src = (source_db or "").strip()
+    tgt = (target_db or "").strip()
+    if not src or not tgt or src.lower() == tgt.lower():
+        return
+    root = Path(input_dir)
+    if not root.is_dir():
+        return
+    prefix = f"{src}."
+    for path in list(root.iterdir()):
+        if not path.is_file() or not path.name.startswith(prefix):
+            continue
+        new_name = f"{tgt}.{path.name[len(prefix) :]}"
+        dest = path.with_name(new_name)
+        if dest.exists():
+            dest.unlink()
+        path.rename(dest)
+    meta = root / "metadata"
+    if meta.is_file():
+        raw = meta.read_text(encoding="utf-8", errors="replace")
+        if src in raw:
+            meta.write_text(raw.replace(src, tgt), encoding="utf-8")
+    log(f"Mydumper folder remapped for load: `{src}` -> `{tgt}`.")
+
+
+def _mydumper_restore_file_groups(
+    input_dir: Path,
+) -> Tuple[List[Path], List[Path], List[Path]]:
+    """
+    Group mydumper .sql artifacts for ordered restore.
+
+    Returns (preamble, table_schema, table_data) file paths.
+    """
+    preamble: List[Path] = []
+    schema_files: List[Path] = []
+    data_files: List[Path] = []
+    for path in sorted(input_dir.glob("*.sql"), key=lambda p: p.name.lower()):
+        name = path.name.lower()
+        if name == "dump.sql":
+            continue
+        if name.endswith("-schema.sql"):
+            schema_files.append(path)
+        elif "-schema-" in name:
+            preamble.append(path)
+        else:
+            data_files.append(path)
+    return preamble, schema_files, data_files
 
 
 def _pymysql_connect(target: MysqlEndpoint, *, log: Optional[Callable[[str], None]] = None):
@@ -1014,6 +1098,191 @@ def _pymysql_connect(target: MysqlEndpoint, *, log: Optional[Callable[[str], Non
     return conn
 
 
+def _pymysql_load_sql_file(
+    target: MysqlEndpoint,
+    sql_file: Path,
+    log: Callable[[str], None],
+    *,
+    disable_foreign_key_checks: bool = False,
+    cancel: Optional[threading.Event] = None,
+    on_stmt_bytes: Optional[Callable[[int], None]] = None,
+) -> None:
+    """Execute all statements in one dump file using a dedicated pymysql session."""
+    import pymysql
+
+    sql_file = Path(sql_file)
+    conn = None
+    try:
+        conn = _pymysql_connect(target, log=log)
+
+        def _reconnect() -> None:
+            nonlocal conn
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conn = _pymysql_connect(target, log=log)
+
+        def _run_sql(sql: str) -> None:
+            nonlocal conn
+            for attempt in range(4):
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute(sql)
+                        while cur.nextset() is not None:
+                            pass
+                    return
+                except pymysql.err.OperationalError as e:
+                    code = int(e.args[0]) if e.args else 0
+                    if code in (2006, 2013) and attempt < 3:
+                        log("Connection dropped — reconnecting and retrying…")
+                        _reconnect()
+                        continue
+                    raise
+
+        if disable_foreign_key_checks:
+            _run_sql("SET SESSION FOREIGN_KEY_CHECKS=0")
+
+        for stmt in _iter_mysql_dump_statements(sql_file):
+            if cancel is not None and cancel.is_set():
+                raise RuntimeError("Load was cancelled.")
+            nbytes = len(stmt.encode("utf-8", errors="replace")) + 1
+            if on_stmt_bytes is not None:
+                on_stmt_bytes(nbytes)
+            _run_sql(stmt)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _run_mydumper_restore_via_pymysql(
+    target: MysqlEndpoint,
+    input_dir: Path,
+    opts: MydumperOptions,
+    log: Callable[[str], None],
+    *,
+    cancel: Optional[threading.Event] = None,
+    progress_callback: Optional[MigrationProgressFn] = None,
+    restore_goal_bytes: Optional[int] = None,
+    restore_time_goal_sec: Optional[float] = None,
+    progress_context: str = "",
+    disable_foreign_key_checks: bool = True,
+) -> None:
+    """Load mydumper per-table files in parallel (Microsoft Entra / pymysql path)."""
+    input_dir = Path(input_dir)
+    preamble, schema_files, data_files = _mydumper_restore_file_groups(input_dir)
+    if not preamble and not schema_files and not data_files:
+        raise ValueError(f"No mydumper SQL files found in {input_dir}")
+
+    workers = max(1, int(opts.threads))
+    file_count = len(preamble) + len(schema_files) + len(data_files)
+    dump_bytes = _path_progress_size(input_dir)
+    baseline_dest = estimate_mysql_database_bytes(target)
+    byte_goal = int(restore_goal_bytes or 0) or dump_bytes
+    if baseline_dest > 0 and byte_goal > baseline_dest:
+        byte_goal = byte_goal - baseline_dest
+    byte_goal = max(byte_goal, dump_bytes)
+    time_goal = float(restore_time_goal_sec or 0)
+    if time_goal <= 0:
+        time_goal = _restore_time_goal_seconds(dump_bytes)
+
+    def _dest_delta_bytes() -> int:
+        return max(0, estimate_mysql_database_bytes(target) - baseline_dest)
+
+    log(
+        "Restore via Python connector (Microsoft Entra) — "
+        f"{file_count} mydumper file(s), up to {workers} parallel worker(s)."
+    )
+    progress_bytes = [0]
+    progress_lock = threading.Lock()
+    files_done = [0]
+    start = time.monotonic()
+    stop_poll = threading.Event()
+
+    def _note_bytes(n: int) -> None:
+        with progress_lock:
+            progress_bytes[0] += n
+
+    def _load_file(path: Path) -> None:
+        if cancel is not None and cancel.is_set():
+            raise RuntimeError("Load was cancelled.")
+        _pymysql_load_sql_file(
+            target,
+            path,
+            log,
+            disable_foreign_key_checks=disable_foreign_key_checks,
+            cancel=cancel,
+            on_stmt_bytes=_note_bytes,
+        )
+        with progress_lock:
+            files_done[0] += 1
+        log(f"Loaded `{path.name}` ({files_done[0]}/{file_count} files).")
+
+    def _poll_progress() -> None:
+        last_log = start
+        while not stop_poll.is_set():
+            if cancel is not None and cancel.is_set():
+                return
+            current = max(_dest_delta_bytes(), progress_bytes[0])
+            pct_bytes = min(99.0, current * 100.0 / byte_goal) if byte_goal > 0 else 0.0
+            elapsed = time.monotonic() - start
+            pct_time = min(99.0, elapsed * 100.0 / time_goal) if time_goal > 0 else 0.0
+            pct = max(pct_bytes, pct_time)
+            detail = (
+                f"loaded ~{_format_bytes(current)} / ~{_format_bytes(byte_goal)} on target"
+                if byte_goal > 0
+                else "loading…"
+            )
+            if progress_context:
+                detail = f"{progress_context} | {detail}"
+            detail = f"{detail} | {files_done[0]}/{file_count} files"
+            _call_migration_progress(
+                progress_callback, "restore", pct, current, byte_goal, detail
+            )
+            if time.monotonic() - last_log >= 40:
+                log(f"Restore still running ({int(elapsed)}s elapsed) — {detail}")
+                last_log = time.monotonic()
+            stop_poll.wait(2.0)
+
+    def _run_parallel(paths: Sequence[Path]) -> None:
+        if not paths:
+            return
+        if workers == 1 or len(paths) == 1:
+            for path in paths:
+                _load_file(path)
+            return
+        with ThreadPoolExecutor(max_workers=min(workers, len(paths))) as pool:
+            futures = [pool.submit(_load_file, path) for path in paths]
+            for fut in as_completed(futures):
+                fut.result()
+
+    poller = threading.Thread(target=_poll_progress, daemon=True)
+    poller.start()
+    try:
+        for path in preamble:
+            _load_file(path)
+        _run_parallel(schema_files)
+        _run_parallel(data_files)
+    finally:
+        stop_poll.set()
+        poller.join(timeout=5)
+
+    if cancel is not None and cancel.is_set():
+        raise RuntimeError("Load was cancelled.")
+
+    _call_migration_progress(
+        progress_callback,
+        "restore",
+        100.0,
+        max(_dest_delta_bytes(), byte_goal),
+        byte_goal,
+        progress_context or "restore complete",
+    )
+
+
 def _run_mysql_restore_via_pymysql(
     target: MysqlEndpoint,
     sql_file: Path,
@@ -1027,8 +1296,6 @@ def _run_mysql_restore_via_pymysql(
     disable_foreign_key_checks: bool = False,
 ) -> None:
     """Load dump.sql using pymysql (required for Entra — bundled mysql.exe lacks auth plugins)."""
-    import pymysql
-
     sql_file = Path(sql_file)
     dump_bytes = int(sql_file.stat().st_size)
     baseline_dest = estimate_mysql_database_bytes(target)
@@ -1053,87 +1320,19 @@ def _run_mysql_restore_via_pymysql(
     start = time.monotonic()
 
     def _worker() -> None:
-        conn = None
         try:
-            conn = _pymysql_connect(target, log=log)
-            pending: List[str] = []
-            pending_size = 0
-            max_batch_bytes = _PYMYSQL_RESTORE_BATCH_BYTES
-
-            def _reconnect() -> None:
-                nonlocal conn
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-                conn = _pymysql_connect(target, log=log)
-
-            def _run_sql(sql: str) -> None:
-                nonlocal conn
-                for attempt in range(4):
-                    try:
-                        with conn.cursor() as cur:
-                            cur.execute(sql)
-                            while cur.nextset() is not None:
-                                pass
-                        return
-                    except pymysql.err.OperationalError as e:
-                        code = int(e.args[0]) if e.args else 0
-                        if code in (2006, 2013) and attempt < 3:
-                            log("Connection dropped — reconnecting and retrying…")
-                            _reconnect()
-                            continue
-                        raise
-
-            def _flush(batch: List[str]) -> None:
-                if not batch:
-                    return
-                if cancel is not None and cancel.is_set():
-                    return
-                if len(batch) == 1:
-                    _run_sql(batch[0])
-                    return
-                sql = ";\n".join(batch)
-                try:
-                    _run_sql(sql)
-                except pymysql.err.OperationalError as e:
-                    code = int(e.args[0]) if e.args else 0
-                    if code == 1153 and len(batch) > 1:
-                        mid = len(batch) // 2
-                        _flush(batch[:mid])
-                        _flush(batch[mid:])
-                        return
-                    raise
-
-            if disable_foreign_key_checks:
-                _run_sql("SET SESSION FOREIGN_KEY_CHECKS=0")
-
-            for stmt in _iter_mysql_dump_statements(sql_file):
-                if cancel is not None and cancel.is_set():
-                    break
-                progress_bytes[0] += len(stmt.encode("utf-8", errors="replace")) + 1
-                if len(stmt) > max_batch_bytes:
-                    _flush(pending)
-                    pending = []
-                    pending_size = 0
-                    _flush([stmt])
-                    continue
-                pending.append(stmt)
-                pending_size += len(stmt)
-                if pending_size >= max_batch_bytes:
-                    _flush(pending)
-                    pending = []
-                    pending_size = 0
-            _flush(pending)
+            _pymysql_load_sql_file(
+                target,
+                sql_file,
+                log,
+                disable_foreign_key_checks=disable_foreign_key_checks,
+                cancel=cancel,
+                on_stmt_bytes=lambda n: progress_bytes.__setitem__(0, progress_bytes[0] + n),
+            )
         except BaseException as e:
             worker_err.append(e)
         finally:
             done.set()
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
 
     threading.Thread(target=_worker, daemon=True).start()
     last_log = start
@@ -1343,9 +1542,45 @@ def run_myloader(
         raise ValueError(f"Dump directory does not exist: {input_dir}")
     sql_file = input_dir / "dump.sql"
     tgt_auth = (target.auth or "sql").strip().lower()
-    if sql_file.is_file() and (
-        not _is_mydumper_artifact_dir(input_dir) or tgt_auth in MYSQL_ENTRA_AUTHS
-    ):
+    src_db = (source_database or "").strip()
+    tgt_db = target.database.strip()
+    if src_db and tgt_db and src_db.lower() != tgt_db.lower():
+        remap_mydumper_artifact_database(input_dir, src_db, tgt_db, log)
+
+    if tgt_auth in MYSQL_ENTRA_AUTHS:
+        if _is_mydumper_artifact_dir(input_dir):
+            ctx = f"Target {tgt_db} @ {target.host.strip()}"
+            _run_mydumper_restore_via_pymysql(
+                target,
+                input_dir,
+                opts,
+                log,
+                cancel=cancel,
+                progress_callback=progress_callback,
+                restore_goal_bytes=restore_goal_bytes,
+                restore_time_goal_sec=restore_time_goal_sec,
+                progress_context=ctx,
+                disable_foreign_key_checks=True,
+            )
+            return
+        if sql_file.is_file():
+            run_mysql_restore(
+                target,
+                sql_file,
+                log,
+                cancel=cancel,
+                progress_callback=progress_callback,
+                restore_goal_bytes=restore_goal_bytes,
+                restore_time_goal_sec=restore_time_goal_sec,
+                source_database=source_database,
+                disable_foreign_key_checks=disable_foreign_key_checks,
+            )
+            return
+        raise RuntimeError(
+            "Microsoft Entra restore requires a mydumper dump folder or dump.sql."
+        )
+
+    if sql_file.is_file() and not _is_mydumper_artifact_dir(input_dir):
         run_mysql_restore(
             target,
             sql_file,
@@ -1375,11 +1610,7 @@ def run_myloader(
             )
             return
         raise RuntimeError(install_instructions())
-    if tgt_auth in MYSQL_ENTRA_AUTHS:
-        raise RuntimeError(
-            "Microsoft Entra target restore needs dump.sql (mysqldump path). "
-            "myloader cannot authenticate with Entra on this Windows client."
-        )
+
     env = prepare_mydumper_env()
 
     with tempfile.TemporaryDirectory(prefix="amt_myloader_") as tmp:

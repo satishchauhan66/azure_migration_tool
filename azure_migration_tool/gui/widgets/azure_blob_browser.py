@@ -403,7 +403,7 @@ class AzureBlobBrowser(tk.Toplevel):
         self._auth_busy = True
         self._set_auth_toggle_enabled(False)
         self.signed_in_var.set("Signing in...")
-        self._set_status("az logout, then az login --scope — complete sign-in in the PowerShell window.")
+        self._set_status("az logout, then az login — complete sign-in in the browser window.")
 
         def log_status(msg: str) -> None:
             self.after(0, lambda m=msg: self._set_status(m[:200]))
@@ -465,23 +465,8 @@ class AzureBlobBrowser(tk.Toplevel):
         def log_status(msg: str) -> None:
             self.after(0, lambda m=msg: self._set_status(m[:200]))
 
-        if not self._azure_cli_logged_in():
-            def _prompt_sign_in() -> None:
-                self._set_auth_toggle_enabled(True)
-                self._update_auth_toggle_button()
-                self.signed_in_var.set("Not signed in to Azure CLI")
-                self._set_status(
-                    "Click Sign in to Azure (az logout + az login in PowerShell), then Load subscriptions."
-                )
-
-            self.after(0, _prompt_sign_in)
-            return
-
         try:
-            self._credential, arm_err = ensure_arm_credential(
-                log_status,
-                auto_sign_in=False,
-            )
+            self._credential, arm_err = ensure_arm_credential(log_status)
             if arm_err or self._credential is None:
                 self.after(0, lambda msg=arm_err or "Sign-in failed": self._on_list_subscriptions_failed(msg))
                 return

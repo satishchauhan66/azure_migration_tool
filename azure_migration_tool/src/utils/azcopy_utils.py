@@ -10,11 +10,9 @@ single AzCopy job per stripe folder (avoids dozens of parallel Azure CLI token c
 from __future__ import annotations
 
 import os
-import shlex
 import shutil
 import subprocess
 import sys
-import time
 import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -221,81 +219,6 @@ def _az_login_wam_broker_failed(text: str) -> bool:
     )
 
 
-def _powershell_az_login_script(tenant_id: str) -> str:
-    """Script for an interactive PowerShell window (browser-based ``az login``)."""
-    login_cmd = f"az login --scope {AZ_ARM_LOGIN_SCOPE}"
-    if tenant_id:
-        login_cmd = f"az login --tenant {shlex.quote(tenant_id)} --scope {AZ_ARM_LOGIN_SCOPE}"
-    return (
-        "Write-Host 'Azure CLI sign-in (browser). Complete MFA if prompted, then return to the app.' "
-        "-ForegroundColor Cyan; "
-        f"{login_cmd}; "
-        "if ($LASTEXITCODE -eq 0) { "
-        "Write-Host 'Login OK — you can close this window and click Load subscriptions in the app.' "
-        "-ForegroundColor Green "
-        "} else { "
-        "Write-Host 'Login failed — fix errors above or run az logout / az login manually.' "
-        "-ForegroundColor Red "
-        "}"
-    )
-
-
-def _wait_for_az_cli_login(
-    log: Callable[[str], None],
-    *,
-    timeout_sec: int = 600,
-) -> bool:
-    """Poll ``az account show`` until signed in or timeout."""
-    deadline = time.monotonic() + timeout_sec
-    next_hint = time.monotonic() + 15.0
-    while time.monotonic() < deadline:
-        if azure_cli_logged_in():
-            acct = get_azure_cli_account()
-            log(f"[OK] Signed in as {acct.get('user') or 'user'}")
-            return True
-        if time.monotonic() >= next_hint:
-            log("Waiting for Azure CLI sign-in in the PowerShell window…")
-            next_hint = time.monotonic() + 15.0
-        time.sleep(1.0)
-    log(f"Timed out after {timeout_sec}s waiting for az login.")
-    return False
-
-
-def _run_interactive_az_login_browser(
-    log: Callable[[str], None],
-    *,
-    tenant_id: str = "",
-) -> bool:
-    """
-    Open browser-based ``az login`` in the user's PowerShell console and poll for completion.
-
-    Avoids ``cmd.exe /c az.cmd`` (WAM / accounts control failures from GUI subprocesses).
-    """
-    scope_flag = f"--scope {AZ_ARM_LOGIN_SCOPE}"
-    if tenant_id:
-        log(f"az login --tenant <id> {scope_flag}")
-    else:
-        log(f"az login {scope_flag}")
-    if sys.platform.startswith("win"):
-        log("Opening PowerShell — complete sign-in in the browser, then return to this app.")
-        script = _powershell_az_login_script(tenant_id)
-        subprocess.Popen(
-            ["powershell.exe", "-NoExit", "-Command", script],
-            creationflags=subprocess.CREATE_NEW_CONSOLE,
-        )
-        return _wait_for_az_cli_login(log)
-    login_cli: List[str] = ["login", "--scope", AZ_ARM_LOGIN_SCOPE]
-    if tenant_id:
-        login_cli = ["login", "--tenant", tenant_id, "--scope", AZ_ARM_LOGIN_SCOPE]
-    proc = subprocess.Popen(_az_cli_command(*login_cli))
-    try:
-        proc.wait(timeout=600)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        return False
-    return azure_cli_logged_in()
-
-
 def _run_az_login_device_code_streaming(
     args: List[str],
     log: Callable[[str], None],
@@ -492,8 +415,8 @@ def run_az_login(
     """
     Run ``az login``. Returns True when an account is available afterward.
 
-    Default is browser sign-in via an interactive PowerShell window on Windows.
-    Set ``use_device_code=True`` only when device code is explicitly required.
+    Default is interactive browser login (new cmd console on Windows). Set
+    ``use_device_code=True`` only when device code is explicitly required.
     With ``force=True``, always opens sign-in even if a session already exists.
     """
     _log = log or (lambda _m: None)
@@ -532,18 +455,28 @@ def run_az_login(
                 if _az_login_wam_broker_failed(combined):
                     _log("Broker login is unavailable in this session.")
                 return False
-        elif not _run_interactive_az_login_browser(_log, tenant_id=tenant_id):
-            return False
+        else:
+            scope_flag = f"--scope {AZ_ARM_LOGIN_SCOPE}"
+            _log(f"az login {scope_flag}")
+            _log("Opening a console window for az login (complete sign-in in the browser)...")
+            flags = subprocess.CREATE_NEW_CONSOLE if sys.platform.startswith("win") else 0
+            proc = subprocess.Popen(
+                _az_cli_command(*login_args),
+                creationflags=flags,
+            )
+            proc.wait(timeout=600)
+            if proc.returncode != 0:
+                _log(f"az login failed (exit {proc.returncode}).")
+                return False
     except Exception as exc:
         _log(f"az login error: {exc}")
         return False
 
-    if azure_cli_logged_in():
+    after = get_azure_cli_account()
+    if after.get("logged_in"):
+        _log(f"[OK] Signed in as {after.get('user')}")
         return True
-    _log(
-        "Sign-in did not complete. In PowerShell run: az logout "
-        f"then az login --scope {AZ_ARM_LOGIN_SCOPE}"
-    )
+    _log("Sign-in did not complete. Try again or run 'az login' in a terminal.")
     return False
 
 

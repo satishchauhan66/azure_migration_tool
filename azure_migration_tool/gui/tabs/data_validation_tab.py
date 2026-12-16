@@ -701,6 +701,8 @@ class DataValidationTab:
             src_is_db2=src_is_db2,
             src_db_type=src_db_type or self.src_db_type_var.get(),
             default_src_schema=default_src_schema or "",
+            dest_database=(self.dest_db_var.get() or "").strip(),
+            dest_db_type=(self.dest_db_type_var.get() or "").strip(),
             **self._remap_settings(),
         )
     

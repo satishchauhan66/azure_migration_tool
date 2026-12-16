@@ -194,7 +194,11 @@ def fetch_arm_subscriptions(
     if list_err and azure_auth_error_needs_refresh(list_err):
         if log:
             log("Subscription list failed — refreshing sign-in and retrying…")
-        if refresh_azure_sign_in(log, on_device_code=on_device_code, use_device_code=use_device_code):
+        if refresh_azure_sign_in(
+            log,
+            on_device_code=on_device_code,
+            use_device_code=use_device_code,
+        ):
             clear_all_azure_auth_caches()
             cred, err = ensure_arm_credential(
                 log,
