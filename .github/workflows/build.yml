@@ -127,7 +127,6 @@ jobs:
 
       - name: Install NSIS
         shell: pwsh
-        continue-on-error: true
         run: choco install nsis -y
 
       - name: Build installer
@@ -136,14 +135,14 @@ jobs:
         run: |
           cd azure_migration_tool
           .\installer\build_installer.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $ver = "${{ steps.version.outputs.build_version }}"
           $setup = "dist\AzureMigrationTool_Setup_$ver.exe"
-          if (Test-Path $setup) {
-            "has_installer=true" >> $env:GITHUB_OUTPUT
-          } else {
-            "has_installer=false" >> $env:GITHUB_OUTPUT
-            Write-Host "Installer not created (NSIS may be missing); standalone exe is still available." -ForegroundColor Yellow
+          if (-not (Test-Path $setup)) {
+            Write-Error "Setup installer was not created: $setup"
+            exit 1
           }
+          "has_installer=true" >> $env:GITHUB_OUTPUT
 
       - name: Sign NSIS setup exe
         if: env.ENABLE_WINDOWS_CODE_SIGNING == 'true' && steps.installer.outputs.has_installer == 'true'

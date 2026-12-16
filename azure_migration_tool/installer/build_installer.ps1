@@ -240,6 +240,14 @@ if (-not $version) {
     Write-Host "Warning: Could not read version from __init__.py; setup will be AzureMigrationTool_Setup.exe" -ForegroundColor Yellow
 }
 
+# Strip mysql-test / docs from MariaDB trees (NSIS fails on very long paths under mysql-test).
+. (Join-Path $ScriptDir "shared_tools_paths.ps1")
+$MariaRoot = Join-Path $ScriptDir "mariadb_client\extracted\mariadb-10.11.10-winx64"
+$MariaLegacyRoot = Join-Path $ScriptDir "mariadb_client_legacy\extracted\mariadb-10.1.48-winx64"
+foreach ($root in @($MariaRoot, $MariaLegacyRoot)) {
+    if (Test-Path $root) { Trim-MariaDbClientInstallTree -ExtractedRoot $root }
+}
+
 # 6. Run makensis (pass /DVERSION, /DHAVE_ODBC, /DHAVE_JAVA when applicable)
 $makensisArgs = @("installer\AzureMigrationTool.nsi")
 if ($version) { $makensisArgs = @("/DVERSION=$version") + $makensisArgs }

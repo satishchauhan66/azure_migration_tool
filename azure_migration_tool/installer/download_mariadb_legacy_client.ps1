@@ -16,6 +16,10 @@ $DumpExe = Join-Path $SharedMaria "bin\mysqldump.exe"
 
 if ((Test-Path $DumpExe) -and ((Get-Item $DumpExe).Length -gt 100000)) {
     Write-Host "Legacy MariaDB client already present (shared): $SharedMaria"
+    Trim-MariaDbClientInstallTree -ExtractedRoot $SharedMaria
+    $InstallerRoot = Join-Path $ScriptDir "mariadb_client_legacy\extracted\$ExtractFolderName"
+    $AppTools = Join-Path (Join-Path (Join-Path $AppDir "tools\mariadb_client_legacy") "extracted") $ExtractFolderName
+    Sync-MariaDbExtractMirror -SourceRoot $SharedMaria -InstallerRoot $InstallerRoot -AppToolsRoot $AppTools
     exit 0
 }
 
@@ -49,17 +53,13 @@ if (-not (Test-Path $DumpExe)) {
     exit 1
 }
 
+Trim-MariaDbClientInstallTree -ExtractedRoot $SharedMaria
+
 Set-SharedMigrationToolsAcl -Path (Get-SharedMigrationToolsRoot)
 
 $InstallerRoot = Join-Path $ScriptDir "mariadb_client_legacy\extracted\$ExtractFolderName"
-New-Item -ItemType Directory -Force -Path (Split-Path $InstallerRoot -Parent) | Out-Null
-if (Test-Path $InstallerRoot) { Remove-Item -Recurse -Force $InstallerRoot }
-Copy-Item -LiteralPath $SharedMaria -Destination $InstallerRoot -Recurse -Force
-
 $AppTools = Join-Path (Join-Path (Join-Path $AppDir "tools\mariadb_client_legacy") "extracted") $ExtractFolderName
-New-Item -ItemType Directory -Force -Path (Split-Path $AppTools -Parent) | Out-Null
-if (Test-Path $AppTools) { Remove-Item -Recurse -Force $AppTools }
-Copy-Item -LiteralPath $SharedMaria -Destination $AppTools -Recurse -Force
+Sync-MariaDbExtractMirror -SourceRoot $SharedMaria -InstallerRoot $InstallerRoot -AppToolsRoot $AppTools
 
 Write-Host "Legacy MariaDB client installed (all users):"
 Write-Host "  $SharedMaria"

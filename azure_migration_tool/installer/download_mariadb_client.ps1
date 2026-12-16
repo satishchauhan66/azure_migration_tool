@@ -16,6 +16,10 @@ $BinExe = Join-Path $SharedMaria "bin\mysql.exe"
 
 if ((Test-Path $BinExe) -and ((Get-Item $BinExe).Length -gt 100000)) {
     Write-Host "MariaDB client already present (shared): $SharedMaria"
+    Trim-MariaDbClientInstallTree -ExtractedRoot $SharedMaria
+    $InstallerRoot = Join-Path $ScriptDir "mariadb_client\extracted\$ExtractFolderName"
+    $AppTools = Join-Path (Join-Path (Join-Path $AppDir "tools\mariadb_client") "extracted") $ExtractFolderName
+    Sync-MariaDbExtractMirror -SourceRoot $SharedMaria -InstallerRoot $InstallerRoot -AppToolsRoot $AppTools
     & $BinExe --version 2>&1 | Select-Object -First 1
     exit 0
 }
@@ -50,18 +54,13 @@ if (-not (Test-Path $BinExe)) {
     exit 1
 }
 
+Trim-MariaDbClientInstallTree -ExtractedRoot $SharedMaria
+
 Set-SharedMigrationToolsAcl -Path (Get-SharedMigrationToolsRoot)
 
-# Mirror for installer build / dev
 $InstallerRoot = Join-Path $ScriptDir "mariadb_client\extracted\$ExtractFolderName"
-New-Item -ItemType Directory -Force -Path (Split-Path $InstallerRoot -Parent) | Out-Null
-if (Test-Path $InstallerRoot) { Remove-Item -Recurse -Force $InstallerRoot }
-Copy-Item -LiteralPath $SharedMaria -Destination $InstallerRoot -Recurse -Force
-
 $AppTools = Join-Path (Join-Path (Join-Path $AppDir "tools\mariadb_client") "extracted") $ExtractFolderName
-New-Item -ItemType Directory -Force -Path (Split-Path $AppTools -Parent) | Out-Null
-if (Test-Path $AppTools) { Remove-Item -Recurse -Force $AppTools }
-Copy-Item -LiteralPath $SharedMaria -Destination $AppTools -Recurse -Force
+Sync-MariaDbExtractMirror -SourceRoot $SharedMaria -InstallerRoot $InstallerRoot -AppToolsRoot $AppTools
 
 Write-Host "MariaDB client installed (all users):"
 Write-Host "  $SharedMaria"
