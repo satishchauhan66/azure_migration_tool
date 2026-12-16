@@ -197,6 +197,24 @@ class MydumperTab:
             width=20,
         ).pack(anchor=tk.W, pady=(4, 0))
 
+        opt_row = ttk.Frame(scrollable)
+        opt_row.pack(fill=tk.X, padx=10, pady=(2, 4))
+        ttk.Label(opt_row, text="Parallel workers").pack(side=tk.LEFT)
+        self.threads_var = tk.IntVar(value=8)
+        ttk.Spinbox(
+            opt_row,
+            from_=1,
+            to=32,
+            textvariable=self.threads_var,
+            width=5,
+        ).pack(side=tk.LEFT, padx=(6, 8))
+        tk.Label(
+            opt_row,
+            text="(1–32; try 8–16 for Entra restore — stay under Azure max_connections)",
+            fg="gray",
+            font=("Segoe UI", 9),
+        ).pack(side=tk.LEFT)
+
         prog = ttk.LabelFrame(scrollable, text="Progress", padding=10)
         prog.pack(fill=tk.X, padx=10, pady=6)
         self.phase_var = tk.StringVar(value="Ready — click Start migration when connections are filled in.")
@@ -533,8 +551,12 @@ class MydumperTab:
         )
 
     def _migration_options(self) -> MydumperOptions:
+        try:
+            threads = int(self.threads_var.get())
+        except (tk.TclError, ValueError):
+            threads = 8
         return MydumperOptions(
-            threads=4,
+            threads=threads,
             compress=True,
             less_locking=True,
             routines=True,

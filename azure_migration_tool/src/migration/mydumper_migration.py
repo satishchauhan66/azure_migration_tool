@@ -90,6 +90,14 @@ def materialize_mysql_endpoint(
     )
 
 
+MAX_MYDUMPER_THREADS = 32
+
+
+def clamp_mydumper_threads(threads: int) -> int:
+    """Parallel dump/load workers (bounded for Azure connection limits)."""
+    return max(1, min(MAX_MYDUMPER_THREADS, int(threads)))
+
+
 @dataclass
 class MydumperOptions:
     threads: int = 4
@@ -378,7 +386,7 @@ def _build_mydumper_cmd(
         f"--defaults-extra-file={defaults_file}",
         f"--database={ep.database.strip()}",
         f"--outputdir={str(output_dir)}",
-        f"--threads={max(1, int(opts.threads))}",
+        f"--threads={clamp_mydumper_threads(opts.threads)}",
         "--verbose=2",
     ]
     if opts.compress:
@@ -411,7 +419,7 @@ def _build_myloader_cmd(
         f"--defaults-extra-file={defaults_file}",
         f"--database={ep.database.strip()}",
         f"--directory={str(input_dir)}",
-        f"--threads={max(1, int(opts.threads))}",
+        f"--threads={clamp_mydumper_threads(opts.threads)}",
         "--verbose=2",
         "--overwrite-tables",
     ]
@@ -1177,7 +1185,7 @@ def _run_mydumper_restore_via_pymysql(
     if not preamble and not schema_files and not data_files:
         raise ValueError(f"No mydumper SQL files found in {input_dir}")
 
-    workers = max(1, int(opts.threads))
+    workers = clamp_mydumper_threads(opts.threads)
     file_count = len(preamble) + len(schema_files) + len(data_files)
     dump_bytes = _path_progress_size(input_dir)
     baseline_dest = estimate_mysql_database_bytes(target)

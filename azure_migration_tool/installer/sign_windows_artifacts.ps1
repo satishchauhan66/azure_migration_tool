@@ -122,7 +122,7 @@ foreach ($file in $toSign) {
         Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
         Write-Error "signtool failed for $file (exit $LASTEXITCODE)"
     }
-    & $signtool verify /pa /ph $file
+    & $signtool verify /v /pa /ph $file
     if ($LASTEXITCODE -ne 0) {
         Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
         Write-Error "Signature verification failed for $file"
