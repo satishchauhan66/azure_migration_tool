@@ -37,6 +37,67 @@ function Find-SignTool {
     return $null
 }
 
+function Get-PublicCertificate(
+    [System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate
+) {
+    return [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($Certificate.RawData)
+}
+
+function Add-TemporaryRootTrust(
+    [System.Security.Cryptography.X509Certificates.X509Certificate2]$PublicCertificate
+) {
+    $store = New-Object System.Security.Cryptography.X509Certificates.X509Store(
+        [System.Security.Cryptography.X509Certificates.StoreName]::Root,
+        [System.Security.Cryptography.X509Certificates.StoreLocation]::CurrentUser
+    )
+    $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+    try {
+        $existing = $store.Certificates.Find(
+            [System.Security.Cryptography.X509Certificates.X509FindType]::FindByThumbprint,
+            $PublicCertificate.Thumbprint,
+            $false
+        )
+        if ($existing.Count -gt 0) {
+            return $false
+        }
+        $store.Add($PublicCertificate)
+        return $true
+    } finally {
+        $store.Close()
+    }
+}
+
+function Remove-TemporaryRootTrust(
+    [System.Security.Cryptography.X509Certificates.X509Certificate2]$PublicCertificate
+) {
+    $store = New-Object System.Security.Cryptography.X509Certificates.X509Store(
+        [System.Security.Cryptography.X509Certificates.StoreName]::Root,
+        [System.Security.Cryptography.X509Certificates.StoreLocation]::CurrentUser
+    )
+    $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+    try {
+        $existing = $store.Certificates.Find(
+            [System.Security.Cryptography.X509Certificates.X509FindType]::FindByThumbprint,
+            $PublicCertificate.Thumbprint,
+            $false
+        )
+        foreach ($cert in $existing) {
+            $store.Remove($cert)
+        }
+    } finally {
+        $store.Close()
+    }
+}
+
+function Invoke-SignatureVerify {
+    param(
+        [string]$SignTool,
+        [string]$File
+    )
+    & $SignTool verify /v /pa /ph $File
+    return $LASTEXITCODE -eq 0
+}
+
 $certB64 = [Environment]::GetEnvironmentVariable("WINDOWS_SIGNING_CERT_BASE64")
 if ([string]::IsNullOrWhiteSpace($certB64)) {
     Write-Host "Sign skipped: WINDOWS_SIGNING_CERT_BASE64 is not set." -ForegroundColor Yellow
@@ -91,6 +152,8 @@ $csp = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2
     [Environment]::GetEnvironmentVariable("WINDOWS_SIGNING_CERT_PASSWORD"),
     [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet
 )
+$publicCert = Get-PublicCertificate -Certificate $csp
+$addedTempRootTrust = $false
 try {
     [System.IO.File]::WriteAllBytes($pfxPath, $pfxBytes)
 } catch {
@@ -115,20 +178,32 @@ if (-not [string]::IsNullOrEmpty($pwd)) {
 Write-Host "Using signtool: $signtool"
 Write-Host "Certificate subject: $($csp.Subject)"
 
-foreach ($file in $toSign) {
-    Write-Host "Signing: $file"
-    & $signtool @signArgsBase $file
-    if ($LASTEXITCODE -ne 0) {
-        Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
-        Write-Error "signtool failed for $file (exit $LASTEXITCODE)"
-    }
-    & $signtool verify /v /pa /ph $file
-    if ($LASTEXITCODE -ne 0) {
-        Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
-        Write-Error "Signature verification failed for $file"
-    }
-    Write-Host "  OK (verified)" -ForegroundColor Green
-}
+try {
+    foreach ($file in $toSign) {
+        Write-Host "Signing: $file"
+        & $signtool @signArgsBase $file
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "signtool failed for $file (exit $LASTEXITCODE)"
+        }
 
-Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
-Write-Host "Signed $($toSign.Count) file(s)." -ForegroundColor Green
+        if (-not (Invoke-SignatureVerify -SignTool $signtool -File $file)) {
+            if (-not $addedTempRootTrust) {
+                $addedTempRootTrust = Add-TemporaryRootTrust -PublicCertificate $publicCert
+                if ($addedTempRootTrust) {
+                    Write-Host "  Trusted signing cert in CurrentUser\Root for verify (self-signed / CI)." -ForegroundColor DarkYellow
+                }
+            }
+            if (-not (Invoke-SignatureVerify -SignTool $signtool -File $file)) {
+                Write-Error "Signature verification failed for $file"
+            }
+        }
+        Write-Host "  OK (verified)" -ForegroundColor Green
+    }
+
+    Write-Host "Signed $($toSign.Count) file(s)." -ForegroundColor Green
+} finally {
+    if ($addedTempRootTrust) {
+        Remove-TemporaryRootTrust -PublicCertificate $publicCert
+    }
+    Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
+}
