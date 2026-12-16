@@ -16,8 +16,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple
 
-# phase, percent 0–100, bytes_done, bytes_goal (0 if unknown)
-MigrationProgressFn = Callable[[str, float, int, int], None]
+# phase, pct, bytes_done, bytes_goal, detail, chunks_done, chunks_total (0 = N/A)
+MigrationProgressFn = Callable[..., None]
 
 from ..utils.mydumper_tools import (
     ensure_legacy_mariadb_client_python,
@@ -416,13 +416,19 @@ def _call_migration_progress(
     current: int,
     goal: int,
     detail: str = "",
+    *,
+    chunks_done: int = 0,
+    chunks_total: int = 0,
 ) -> None:
     if callback is None:
         return
     try:
-        callback(phase, pct, current, goal, detail)
+        callback(phase, pct, current, goal, detail, chunks_done, chunks_total)
     except TypeError:
-        callback(phase, pct, current, goal)
+        try:
+            callback(phase, pct, current, goal, detail)
+        except TypeError:
+            callback(phase, pct, current, goal)
 
 
 def _path_progress_size(path: Path) -> int:
@@ -902,39 +908,15 @@ def run_mysqldump(
     return output_dir
 
 
-def _delimiter_pos_outside_quotes(text: str, delimiter: str, *, start: int = 0) -> int:
-    """Return index of delimiter at/after start, or -1 if none (respect quotes and -- comments)."""
-    i = start
-    in_quote: Optional[str] = None
-    escape = False
-    dlen = len(delimiter)
-    while i < len(text):
-        ch = text[i]
-        if escape:
-            escape = False
-            i += 1
-            continue
-        if in_quote:
-            if ch == "\\" and in_quote in ("'", '"'):
-                escape = True
-            elif ch == in_quote:
-                in_quote = None
-            i += 1
-            continue
-        if ch in ("'", '"', "`"):
-            in_quote = ch
-            i += 1
-            continue
-        if ch == "-" and i + 1 < len(text) and text[i + 1] == "-":
-            nl = text.find("\n", i)
-            if nl < 0:
-                return -1
-            i = nl + 1
-            continue
-        if dlen > 0 and text.startswith(delimiter, i):
-            return i
-        i += 1
-    return -1
+def _dump_tokens(delimiter: str) -> re.Pattern:
+    # Skip entire quoted strings in the regex engine, not one Python iteration
+    # per byte of a multi-MiB INSERT. An unfinished quote/comment needs another line.
+    return re.compile(
+        r"""'[^'\\]*(?:\\.[^'\\]*)*'|"[^"\\]*(?:\\.[^"\\]*)*"|`[^`]*`"""
+        r"""|/\*.*?\*/|--(?=\s|$)[^\n]*|\#[^\n]*"""
+        r"""|(?P<unfinished>['"`]|/\*)|(?P<end>""" + re.escape(delimiter) + ")",
+        re.DOTALL,
+    )
 
 
 def _iter_mysql_dump_statements(path: Path):
@@ -945,28 +927,40 @@ def _iter_mysql_dump_statements(path: Path):
     the active delimiter outside quotes.
     """
     delimiter = ";"
-    buf = ""
+    tokens = _dump_tokens(delimiter)
+    pending: List[str] = []
 
     with path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
         for line in fh:
-            stripped = line.strip()
-            if not buf.strip() and stripped.upper().startswith("DELIMITER "):
-                parts = stripped.split(None, 1)
-                if len(parts) == 2 and parts[0].upper() == "DELIMITER":
-                    delimiter = parts[1]
+            if not pending:
+                line = line.lstrip()
+                if not line or line.startswith(("-- ", "--\n", "--\r", "#")):
                     continue
-
-            buf += line
-            while True:
-                pos = _delimiter_pos_outside_quotes(buf, delimiter)
-                if pos < 0:
+                if line[:10].upper().rstrip() == "DELIMITER":
+                    parts = line.strip().split(None, 1)
+                    if len(parts) == 2:
+                        delimiter = parts[1]
+                        tokens = _dump_tokens(delimiter)
+                        continue
+            pending.append(line)
+            if delimiter not in line:
+                continue
+            text = "".join(pending)
+            pending.clear()
+            start = 0
+            for match in tokens.finditer(text):
+                if match.lastgroup == "unfinished":
                     break
-                stmt = buf[:pos].strip()
-                buf = buf[pos + len(delimiter) :].lstrip("\r\n\t ")
-                if stmt:
-                    yield stmt
+                if match.lastgroup == "end":
+                    stmt = text[start:match.start()].strip()
+                    if stmt:
+                        yield stmt
+                    start = match.end()
+            rest = text[start:].lstrip()
+            if rest and not rest.startswith(("-- ", "#")):
+                pending.append(rest)
 
-        tail = buf.strip()
+        tail = "".join(pending).strip()
         if tail:
             yield tail
 
@@ -1048,11 +1042,48 @@ def _pymysql_connect(target: MysqlEndpoint, *, log: Optional[Callable[[str], Non
     )
     with conn.cursor() as cur:
         cur.execute("SET SESSION net_read_timeout=28800, net_write_timeout=28800")
-        try:
-            cur.execute("SET SESSION max_allowed_packet=134217728")
-        except Exception:
-            pass
     return conn
+
+
+_RESTORE_BATCH_BYTES = 8 * 1024 * 1024
+_RESTORE_BATCH_STATEMENTS = 256
+
+
+def _mysql_restore_batches(sql_file: Path, limit: int, cancel: Optional[threading.Event]):
+    """Pack consecutive inserts into bounded requests without changing SQL order."""
+    pending: List[str] = []
+    size = 0
+    for stmt in _iter_mysql_dump_statements(sql_file):
+        if cancel is not None and cancel.is_set():
+            raise RuntimeError("Load was cancelled.")
+        nbytes = len(stmt) if stmt.isascii() else len(stmt.encode("utf-8"))
+        insert = stmt[:13].upper().startswith(("INSERT INTO ", "REPLACE INTO "))
+        # Keep DDL, session settings and routines separate. Count the separator
+        # between statements against the server's packet limit as well.
+        if pending and (
+            not insert or size + 2 + nbytes > limit or len(pending) >= _RESTORE_BATCH_STATEMENTS
+        ):
+            yield ";\n".join(pending), size
+            pending.clear()
+            size = 0
+        if not insert or nbytes >= limit:
+            yield stmt, nbytes
+        else:
+            size += nbytes + (2 if pending else 0)
+            pending.append(stmt)
+    if pending:
+        yield ";\n".join(pending), size
+
+
+def _restore_batch_limit_from_cursor(cur) -> int:
+    cur.execute("SELECT @@SESSION.max_allowed_packet")
+    row = cur.fetchone()
+    packet = int(row[0]) if row and row[0] is not None else _RESTORE_BATCH_BYTES
+    return min(_RESTORE_BATCH_BYTES, max(1, packet - 1024))
+
+
+def _count_mysql_restore_batches(sql_file: Path, limit: int) -> int:
+    return sum(1 for _ in _mysql_restore_batches(sql_file, limit, None))
 
 
 def _pymysql_load_sql_file(
@@ -1063,56 +1094,40 @@ def _pymysql_load_sql_file(
     disable_foreign_key_checks: bool = False,
     cancel: Optional[threading.Event] = None,
     on_stmt_bytes: Optional[Callable[[int], None]] = None,
+    chunk_progress: Optional[dict] = None,
 ) -> None:
-    """Execute all statements in one dump file using a dedicated pymysql session."""
-    import pymysql
-
-    sql_file = Path(sql_file)
-    conn = None
-    try:
-        conn = _pymysql_connect(target, log=log)
-
-        def _reconnect() -> None:
-            nonlocal conn
-            try:
-                conn.close()
-            except Exception:
-                pass
-            conn = _pymysql_connect(target, log=log)
-
-        def _run_sql(sql: str) -> None:
-            nonlocal conn
-            for attempt in range(4):
-                try:
-                    with conn.cursor() as cur:
-                        cur.execute(sql)
-                        while cur.nextset() is not None:
-                            pass
-                    return
-                except pymysql.err.OperationalError as e:
-                    code = int(e.args[0]) if e.args else 0
-                    if code in (2006, 2013) and attempt < 3:
-                        log("Connection dropped — reconnecting and retrying…")
-                        _reconnect()
-                        continue
-                    raise
-
+    """Load a dump on one session, preserving locks and transaction boundaries."""
+    if cancel is not None and cancel.is_set():
+        raise RuntimeError("Load was cancelled.")
+    with closing(_pymysql_connect(target, log=log)) as conn, conn.cursor() as cur:
+        limit = _restore_batch_limit_from_cursor(cur)
         if disable_foreign_key_checks:
-            _run_sql("SET SESSION FOREIGN_KEY_CHECKS=0")
+            cur.execute("SET SESSION FOREIGN_KEY_CHECKS=0")
 
-        for stmt in _iter_mysql_dump_statements(sql_file):
+        for sql, nbytes in _mysql_restore_batches(Path(sql_file), limit, cancel):
             if cancel is not None and cancel.is_set():
                 raise RuntimeError("Load was cancelled.")
-            nbytes = len(stmt.encode("utf-8", errors="replace")) + 1
+            # A lost response may follow a committed insert. Never replay a
+            # partially applied batch or continue on a session missing its SETs.
+            cur.execute(sql)
+            while cur.nextset() is not None:
+                pass
             if on_stmt_bytes is not None:
                 on_stmt_bytes(nbytes)
-            _run_sql(stmt)
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            if chunk_progress is not None:
+                lock = chunk_progress.get("lock")
+                if lock is not None:
+                    with lock:
+                        chunk_progress["done"] = int(chunk_progress.get("done", 0)) + 1
+                        done = int(chunk_progress["done"])
+                        total = int(chunk_progress.get("total", 0))
+                else:
+                    chunk_progress["done"] = int(chunk_progress.get("done", 0)) + 1
+                    done = int(chunk_progress["done"])
+                    total = int(chunk_progress.get("total", 0))
+                notify = chunk_progress.get("notify")
+                if notify is not None:
+                    notify(done, total)
 
 
 def _run_mydumper_restore_via_pymysql(
@@ -1135,26 +1150,43 @@ def _run_mydumper_restore_via_pymysql(
         raise ValueError(f"No mydumper SQL files found in {input_dir}")
 
     workers = clamp_mydumper_threads(opts.threads)
-    file_count = len(preamble) + len(schema_files) + len(data_files)
-    dump_bytes = _path_progress_size(input_dir)
-    baseline_dest = estimate_mysql_database_bytes(target)
-    byte_goal = int(restore_goal_bytes or 0) or dump_bytes
-    if baseline_dest > 0 and byte_goal > baseline_dest:
-        byte_goal = byte_goal - baseline_dest
-    byte_goal = max(byte_goal, dump_bytes)
-    time_goal = float(restore_time_goal_sec or 0)
-    if time_goal <= 0:
-        time_goal = _restore_time_goal_seconds(dump_bytes)
+    all_paths = [*preamble, *schema_files, *data_files]
+    file_count = len(all_paths)
+    byte_goal = sum(p.stat().st_size for p in all_paths)
 
-    def _dest_delta_bytes() -> int:
-        return max(0, estimate_mysql_database_bytes(target) - baseline_dest)
-
-    log(
-        "Restore via Python connector (Microsoft Entra) — "
-        f"{file_count} mydumper file(s), up to {workers} parallel worker(s)."
-    )
+    with closing(_pymysql_connect(target, log=log)) as conn, conn.cursor() as cur:
+        batch_limit = _restore_batch_limit_from_cursor(cur)
+    chunks_total = sum(_count_mysql_restore_batches(p, batch_limit) for p in all_paths)
+    chunk_state = {"done": 0, "total": chunks_total, "lock": threading.Lock()}
     progress_bytes = [0]
     progress_lock = threading.Lock()
+
+    def _notify_chunks(done: int, total: int) -> None:
+        with progress_lock:
+            current = progress_bytes[0]
+        pct = min(99.0, current * 100.0 / byte_goal) if byte_goal > 0 else 0.0
+        if total > 0:
+            pct = max(pct, min(99.0, done * 100.0 / total))
+        detail = f"processed ~{_format_bytes(current)} / {_format_bytes(byte_goal)} of SQL"
+        if progress_context:
+            detail = f"{progress_context} | {detail}"
+        _call_migration_progress(
+            progress_callback,
+            "restore",
+            pct,
+            current,
+            byte_goal,
+            detail,
+            chunks_done=done,
+            chunks_total=total,
+        )
+
+    chunk_state["notify"] = _notify_chunks
+    log(
+        "Restore via Python connector (Microsoft Entra) — "
+        f"{file_count} mydumper file(s), {chunks_total} load chunk(s), "
+        f"up to {workers} parallel worker(s)."
+    )
     files_done = [0]
     start = time.monotonic()
     stop_poll = threading.Event()
@@ -1173,6 +1205,7 @@ def _run_mydumper_restore_via_pymysql(
             disable_foreign_key_checks=disable_foreign_key_checks,
             cancel=cancel,
             on_stmt_bytes=_note_bytes,
+            chunk_progress=chunk_state,
         )
         with progress_lock:
             files_done[0] += 1
@@ -1183,21 +1216,29 @@ def _run_mydumper_restore_via_pymysql(
         while not stop_poll.is_set():
             if cancel is not None and cancel.is_set():
                 return
-            current = max(_dest_delta_bytes(), progress_bytes[0])
-            pct_bytes = min(99.0, current * 100.0 / byte_goal) if byte_goal > 0 else 0.0
+            with progress_lock:
+                current, completed = progress_bytes[0], files_done[0]
+            with chunk_state["lock"]:
+                chunks_done, chunks_total = chunk_state["done"], chunk_state["total"]
+            pct = min(99.0, current * 100.0 / byte_goal) if byte_goal > 0 else 0.0
             elapsed = time.monotonic() - start
-            pct_time = min(99.0, elapsed * 100.0 / time_goal) if time_goal > 0 else 0.0
-            pct = max(pct_bytes, pct_time)
             detail = (
-                f"loaded ~{_format_bytes(current)} / ~{_format_bytes(byte_goal)} on target"
+                f"processed ~{_format_bytes(current)} / {_format_bytes(byte_goal)} of SQL"
                 if byte_goal > 0
                 else "loading…"
             )
             if progress_context:
                 detail = f"{progress_context} | {detail}"
-            detail = f"{detail} | {files_done[0]}/{file_count} files"
+            detail = f"{detail} | {completed}/{file_count} files"
             _call_migration_progress(
-                progress_callback, "restore", pct, current, byte_goal, detail
+                progress_callback,
+                "restore",
+                pct,
+                current,
+                byte_goal,
+                detail,
+                chunks_done=chunks_done,
+                chunks_total=chunks_total,
             )
             if time.monotonic() - last_log >= 40:
                 log(f"Restore still running ({int(elapsed)}s elapsed) — {detail}")
@@ -1234,9 +1275,11 @@ def _run_mydumper_restore_via_pymysql(
         progress_callback,
         "restore",
         100.0,
-        max(_dest_delta_bytes(), byte_goal),
+        byte_goal,
         byte_goal,
         progress_context or "restore complete",
+        chunks_done=chunk_state["total"],
+        chunks_total=chunk_state["total"],
     )
 
 
@@ -1254,27 +1297,43 @@ def _run_mysql_restore_via_pymysql(
 ) -> None:
     """Load dump.sql using pymysql (required for Entra — bundled mysql.exe lacks auth plugins)."""
     sql_file = Path(sql_file)
-    dump_bytes = int(sql_file.stat().st_size)
-    baseline_dest = estimate_mysql_database_bytes(target)
-    byte_goal = int(restore_goal_bytes or 0) or dump_bytes
-    if baseline_dest > 0 and byte_goal > baseline_dest:
-        byte_goal = byte_goal - baseline_dest
-    byte_goal = max(byte_goal, dump_bytes)
-    time_goal = float(restore_time_goal_sec or 0)
-    if time_goal <= 0:
-        time_goal = _restore_time_goal_seconds(dump_bytes)
+    # The worker reports completed SQL directly. Polling information_schema
+    # every two seconds opened hundreds of extra TLS/Entra connections.
+    byte_goal = sql_file.stat().st_size
 
-    def _dest_delta_bytes() -> int:
-        return max(0, estimate_mysql_database_bytes(target) - baseline_dest)
-
+    with closing(_pymysql_connect(target, log=log)) as conn, conn.cursor() as cur:
+        batch_limit = _restore_batch_limit_from_cursor(cur)
+    chunks_total = _count_mysql_restore_batches(sql_file, batch_limit)
+    chunk_state = {"done": 0, "total": chunks_total}
     log(
         "Restore via Python connector (Microsoft Entra — portable mysql client "
-        "cannot load Azure auth plugins on Windows)."
+        f"cannot load Azure auth plugins on Windows). {chunks_total} load chunk(s) planned."
     )
     progress_bytes = [0]
     worker_err: List[BaseException] = []
     done = threading.Event()
     start = time.monotonic()
+
+    def _notify_chunks(done_n: int, total_n: int) -> None:
+        current = progress_bytes[0]
+        pct = min(99.0, current * 100.0 / byte_goal) if byte_goal > 0 else 0.0
+        if total_n > 0:
+            pct = max(pct, min(99.0, done_n * 100.0 / total_n))
+        detail = f"processed ~{_format_bytes(current)} / {_format_bytes(byte_goal)} of SQL"
+        if progress_context:
+            detail = f"{progress_context} | {detail}"
+        _call_migration_progress(
+            progress_callback,
+            "restore",
+            pct,
+            current,
+            byte_goal,
+            detail,
+            chunks_done=done_n,
+            chunks_total=total_n,
+        )
+
+    chunk_state["notify"] = _notify_chunks
 
     def _worker() -> None:
         try:
@@ -1285,6 +1344,7 @@ def _run_mysql_restore_via_pymysql(
                 disable_foreign_key_checks=disable_foreign_key_checks,
                 cancel=cancel,
                 on_stmt_bytes=lambda n: progress_bytes.__setitem__(0, progress_bytes[0] + n),
+                chunk_progress=chunk_state,
             )
         except BaseException as e:
             worker_err.append(e)
@@ -1294,37 +1354,46 @@ def _run_mysql_restore_via_pymysql(
     threading.Thread(target=_worker, daemon=True).start()
     last_log = start
     while not done.is_set():
-        if cancel is not None and cancel.is_set():
-            raise RuntimeError("Load was cancelled.")
-        current = max(_dest_delta_bytes(), progress_bytes[0])
-        pct_bytes = min(99.0, current * 100.0 / byte_goal) if byte_goal > 0 else 0.0
+        current = progress_bytes[0]
+        pct = min(99.0, current * 100.0 / byte_goal) if byte_goal > 0 else 0.0
+        chunks_done, chunks_total = chunk_state["done"], chunk_state["total"]
+        if chunks_total > 0:
+            pct = max(pct, min(99.0, chunks_done * 100.0 / chunks_total))
         elapsed = time.monotonic() - start
-        pct_time = min(99.0, elapsed * 100.0 / time_goal) if time_goal > 0 else 0.0
-        pct = max(pct_bytes, pct_time)
         detail = (
-            f"loaded ~{_format_bytes(current)} / ~{_format_bytes(byte_goal)} on target"
+            f"processed ~{_format_bytes(current)} / {_format_bytes(byte_goal)} of SQL"
             if byte_goal > 0
             else "loading…"
         )
         if progress_context:
             detail = f"{progress_context} | {detail}"
         _call_migration_progress(
-            progress_callback, "restore", pct, current, byte_goal, detail
+            progress_callback,
+            "restore",
+            pct,
+            current,
+            byte_goal,
+            detail,
+            chunks_done=chunks_done,
+            chunks_total=chunks_total,
         )
         if time.monotonic() - last_log >= 40:
             log(f"Restore still running ({int(elapsed)}s elapsed) — {detail}")
             last_log = time.monotonic()
         done.wait(2.0)
-    done.wait()
+    if cancel is not None and cancel.is_set():
+        raise RuntimeError("Load was cancelled.")
     if worker_err:
         raise RuntimeError(f"mysql load failed: {worker_err[0]}") from worker_err[0]
     _call_migration_progress(
         progress_callback,
         "restore",
         100.0,
-        max(_dest_delta_bytes(), byte_goal),
         byte_goal,
-        detail or "restore complete",
+        byte_goal,
+        progress_context or "restore complete",
+        chunks_done=chunks_total,
+        chunks_total=chunks_total,
     )
 
 

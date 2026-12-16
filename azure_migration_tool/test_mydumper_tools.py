@@ -1,10 +1,13 @@
 # Author: Satish Chauhan
 
+import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
 
 try:
+    from src.migration import mydumper_migration as migration
     from src.migration.mydumper_migration import (
         _iter_mysql_dump_statements,
         _mydumper_restore_file_groups,
@@ -13,6 +16,7 @@ try:
     )
     from src.utils import mydumper_tools as mt
 except ImportError:
+    from azure_migration_tool.src.migration import mydumper_migration as migration
     from azure_migration_tool.src.migration.mydumper_migration import (
         _iter_mysql_dump_statements,
         _mydumper_restore_file_groups,
@@ -77,6 +81,88 @@ class TestMydumperTools(unittest.TestCase):
             stmts = list(_iter_mysql_dump_statements(path))
         self.assertEqual(len(stmts), 1)
         self.assertIn("semi;colon", stmts[0])
+
+    def test_mixed_dump_with_multiline_literals_comments_and_custom_delimiter(self):
+        statements = [
+            r"""INSERT INTO `a;b` VALUES ('x\';y', 'a'';b', "c;d")""",
+            "INSERT INTO t VALUES ('first;\nsecond')",
+            "/*!40000 ALTER TABLE `t` ENABLE KEYS */",
+            "CREATE PROCEDURE p() BEGIN\nSELECT 'x$$y'; /* $$ */ SELECT 2;\nEND",
+            "INSERT INTO t VALUES (3)",
+        ]
+        sql = (
+            f"-- dump header;\n{statements[0]}; {statements[1]};\n{statements[2]};\n"
+            f"-- routines\nDELIMITER $$\n{statements[3]}$$\nDELIMITER ;\n{statements[4]};\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "dump.sql"
+            path.write_text(sql, encoding="utf-8", newline="\n")
+            self.assertEqual(list(_iter_mysql_dump_statements(path)), statements)
+
+    def test_batches_honor_utf8_packet_limit_and_session_boundaries(self):
+        insert = "INSERT INTO t VALUES ('日本語;é')"
+        pair = f"{insert};\n{insert}"
+        limit = len(pair.encode("utf-8"))
+        statements = [insert] * 3 + ["COMMIT", insert, "SET @x=1", insert + " " * 100 + "/* large */"]
+        with mock.patch.object(migration, "_iter_mysql_dump_statements", return_value=statements):
+            batches = list(migration._mysql_restore_batches(Path("dump.sql"), limit, None))
+        self.assertEqual([sql for sql, _ in batches], [pair] + statements[2:])
+        for sql, size in batches:
+            self.assertEqual(size, len(sql.encode("utf-8")))
+
+    def test_single_file_restore_batches_without_progress_connections(self):
+        target = MysqlEndpoint("host", 3306, "who", "", "db", auth="entra_mfa")
+        progress = mock.Mock()
+        insert = "INSERT INTO t VALUES (1)"
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.object(migration, "_pymysql_connect") as connect,
+            mock.patch.object(migration, "estimate_mysql_database_bytes") as estimate,
+        ):
+            path = Path(td) / "dump.sql"
+            path.write_text((insert + ";\n") * 100, encoding="utf-8")
+            cur = connect.return_value.cursor.return_value.__enter__.return_value
+            cur.fetchone.return_value = (16 * 1024 * 1024,)
+            cur.nextset.side_effect = [True] * 99 + [None]
+            migration.run_mysql_restore(target, path, mock.Mock(), progress_callback=progress)
+            self.assertEqual(connect.call_count, 2)
+            estimate.assert_not_called()
+            self.assertEqual(cur.execute.call_args.args[0], ";\n".join([insert] * 100))
+            self.assertEqual(cur.nextset.call_count, 100)
+            size = path.stat().st_size
+            self.assertEqual(progress.call_args.args[:4], ("restore", 100.0, size, size))
+            self.assertEqual(progress.call_args.args[5:7], (1, 1))
+
+    def test_partial_batch_failure_is_not_replayed_or_counted(self):
+        target = MysqlEndpoint("host", 3306, "who", "", "db")
+        progress = mock.Mock()
+        with (
+            mock.patch.object(migration, "_pymysql_connect") as connect,
+            mock.patch.object(migration, "_iter_mysql_dump_statements", return_value=[
+                "INSERT INTO t VALUES (1)", "INSERT INTO t VALUES (2)",
+            ]),
+        ):
+            cur = connect.return_value.cursor.return_value.__enter__.return_value
+            cur.fetchone.return_value = (65536,)
+            cur.nextset.side_effect = ConnectionError("lost response")
+            with self.assertRaises(ConnectionError):
+                migration._pymysql_load_sql_file(target, Path("dump.sql"), mock.Mock(), on_stmt_bytes=progress)
+            connect.assert_called_once()
+            connect.return_value.close.assert_called_once()
+            self.assertEqual(cur.execute.call_count, 2)
+            progress.assert_not_called()
+
+    def test_cancel_does_not_flush_pending_inserts(self):
+        cancel = threading.Event()
+
+        def inserts():
+            yield "INSERT INTO t VALUES (1)"
+            cancel.set()
+            yield "INSERT INTO t VALUES (2)"
+
+        with mock.patch.object(migration, "_iter_mysql_dump_statements", return_value=inserts()):
+            with self.assertRaisesRegex(RuntimeError, "cancelled"):
+                next(migration._mysql_restore_batches(Path("dump.sql"), 1024, cancel))
 
     def test_mydumper_restore_file_groups(self):
         import tempfile

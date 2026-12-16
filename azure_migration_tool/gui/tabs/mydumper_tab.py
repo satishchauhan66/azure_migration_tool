@@ -246,6 +246,8 @@ class MydumperTab:
         self.step_progress.pack(fill=tk.X, pady=(8, 4))
         self.step_pct_var = tk.StringVar(value="")
         tk.Label(prog, textvariable=self.step_pct_var, font=("Segoe UI", 9), fg="gray").pack(anchor=tk.W)
+        self.chunks_var = tk.StringVar(value="")
+        tk.Label(prog, textvariable=self.chunks_var, font=("Segoe UI", 9), fg="#555").pack(anchor=tk.W)
         self.disk_var = tk.StringVar(value="")
         tk.Label(prog, textvariable=self.disk_var, font=("Segoe UI", 9), fg="#444").pack(anchor=tk.W, pady=(4, 0))
         self.activity_var = tk.StringVar(value="")
@@ -276,7 +278,7 @@ class MydumperTab:
         )
         self.cancel_btn.pack(side=tk.LEFT)
 
-        self.show_log_var = tk.BooleanVar(value=False)
+        self.show_log_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
             scrollable,
             text="Show technical log",
@@ -290,6 +292,7 @@ class MydumperTab:
         )
         self.log_text.pack(fill=tk.BOTH, expand=True)
         bind_canvas_vertical_scroll(canvas, scrollable)
+        self._toggle_log()
 
         def on_destroy(event):
             if event.widget is self.frame:
@@ -401,6 +404,8 @@ class MydumperTab:
         current: int,
         goal: int,
         detail: str = "",
+        chunks_done: int = 0,
+        chunks_total: int = 0,
     ) -> None:
         labels = {
             "preflight": "Checking connections and tools…",
@@ -438,6 +443,15 @@ class MydumperTab:
         else:
             self.step_pct_var.set("")
 
+        if phase == "restore" and chunks_total > 0:
+            self.chunks_var.set(f"Load chunks: {chunks_done} / {chunks_total} executed")
+        elif phase == "restore":
+            self.chunks_var.set("")
+        elif phase == "done" and chunks_total > 0:
+            self.chunks_var.set(f"Load chunks: {chunks_done} / {chunks_total} executed")
+        else:
+            self.chunks_var.set("")
+
         if phase == "backup":
             if current > 0:
                 self.disk_var.set(f"Backup file on disk: {_fmt_bytes(current)}")
@@ -445,7 +459,7 @@ class MydumperTab:
                 self.disk_var.set(f"Target backup size (estimate): ~{_fmt_bytes(goal)}")
         elif phase == "restore":
             if current > 0:
-                self.disk_var.set(f"Data on Azure (approx.): {_fmt_bytes(current)}")
+                self.disk_var.set(f"Restore processed (approx.): {_fmt_bytes(current)}")
             elif goal > 0:
                 self.disk_var.set(f"Expected load size: ~{_fmt_bytes(goal)}")
         elif phase == "done":
@@ -462,9 +476,13 @@ class MydumperTab:
         current: int,
         goal: int,
         detail: str = "",
+        chunks_done: int = 0,
+        chunks_total: int = 0,
     ) -> None:
         def ui() -> None:
-            self._update_progress_ui(phase, pct, current, goal, detail)
+            self._update_progress_ui(
+                phase, pct, current, goal, detail, chunks_done, chunks_total
+            )
 
         self._ui_queue.put(ui)
 
@@ -474,6 +492,7 @@ class MydumperTab:
         self.step_progress["value"] = 0
         self.overall_pct_var.set("Overall: 0%")
         self.step_pct_var.set("")
+        self.chunks_var.set("")
         self.disk_var.set("")
         self.activity_var.set("")
 
