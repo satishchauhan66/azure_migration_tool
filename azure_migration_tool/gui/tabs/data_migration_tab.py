@@ -946,13 +946,13 @@ exit 0
             ps_bytes = ps_script.encode('utf-16-le')
             ps_encoded = base64.b64encode(ps_bytes).decode('ascii')
             
-            ps_cmd = [
-                "powershell.exe",
-                "-ExecutionPolicy", "Bypass",
-                "-NoProfile",
-                "-NonInteractive",
-                "-EncodedCommand", ps_encoded
-            ]
+            try:
+                from src.utils.subprocess_utils import powershell_hidden_argv
+            except ImportError:
+                from azure_migration_tool.src.utils.subprocess_utils import (
+                    powershell_hidden_argv,
+                )
+            ps_cmd = powershell_hidden_argv(encoded_command=ps_encoded)
             
             self.migration_log.insert(tk.END, "Running PowerShell installation script...\n")
             self.migration_log.see(tk.END)
@@ -962,7 +962,6 @@ exit 0
                 capture_output=True,
                 text=True,
                 timeout=600,  # 10 minutes
-                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
             )
             
             # Display output

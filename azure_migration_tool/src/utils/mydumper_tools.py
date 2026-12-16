@@ -234,7 +234,7 @@ def run_download_scripts(
     Run installer PowerShell download scripts (MariaDB + mydumper).
     Returns (success, message). success=True if MariaDB installed; mydumper may still be missing.
     """
-    from .subprocess_utils import run_silent
+    from .subprocess_utils import powershell_hidden_argv, run_silent
 
     _log = log or (lambda _m: None)
     if not sys.platform.startswith("win"):
@@ -253,14 +253,7 @@ def run_download_scripts(
             return False, msg_m + " " + install_instructions()
         return False, msg_m
 
-    args = [
-        "powershell.exe",
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(ps),
-    ]
+    args = powershell_hidden_argv("-File", str(ps))
     if allow_partial_mydumper:
         args.append("-AllowPartial")
     _log(f"Installing to shared folder: {shared_migration_tools_root()}")

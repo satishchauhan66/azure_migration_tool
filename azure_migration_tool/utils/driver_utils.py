@@ -11,10 +11,13 @@ import subprocess
 import tempfile
 
 try:
-    from src.utils.subprocess_utils import run_silent as _run_silent
+    from src.utils.subprocess_utils import powershell_hidden_argv, run_silent as _run_silent
 except ImportError:
     try:
-        from azure_migration_tool.src.utils.subprocess_utils import run_silent as _run_silent
+        from azure_migration_tool.src.utils.subprocess_utils import (
+            powershell_hidden_argv,
+            run_silent as _run_silent,
+        )
     except ImportError:
         _run_silent = subprocess.run
 import urllib.request
@@ -195,29 +198,22 @@ def install_odbc_driver_elevated(msi_path: str) -> Tuple[bool, str]:
         return False, f"Installer not found: {msi_path}"
     
     try:
-        # Use ShellExecute to run with elevation
         import ctypes
-        
-        # Create a batch script that runs msiexec
-        batch_path = os.path.join(tempfile.gettempdir(), "install_odbc.bat")
+
         log_path = os.path.join(tempfile.gettempdir(), "odbc_install.log")
-        
-        with open(batch_path, 'w') as f:
-            f.write(f'@echo off\n')
-            f.write(f'msiexec /i "{msi_path}" /quiet /norestart IACCEPTMSODBCSQLLICENSETERMS=YES /log "{log_path}"\n')
-            f.write(f'echo Installation exit code: %ERRORLEVEL%\n')
-            f.write(f'pause\n')
-        
-        # Run with elevation
+        params = (
+            f'/i "{msi_path}" /quiet /norestart '
+            f"IACCEPTMSODBCSQLLICENSETERMS=YES /log \"{log_path}\""
+        )
         ret = ctypes.windll.shell32.ShellExecuteW(
             None,
             "runas",
-            "cmd.exe",
-            f'/c "{batch_path}"',
+            "msiexec.exe",
+            params,
             None,
-            1  # SW_SHOWNORMAL
+            0,  # SW_HIDE — silent MSI; only UAC may appear
         )
-        
+
         if ret > 32:
             return True, "Installation started with elevation. Please wait for it to complete."
         else:
@@ -259,7 +255,7 @@ try {{
 if (Test-Path $installerPath) {{
     Write-Host "Installing ODBC Driver..."
     $logPath = Join-Path $tempDir "odbc_install.log"
-    $process = Start-Process -FilePath "msiexec.exe" -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart", "IACCEPTMSODBCSQLLICENSETERMS=YES", "/log", "`"$logPath`"" -Wait -PassThru -Verb RunAs
+    $process = Start-Process -FilePath "msiexec.exe" -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart", "IACCEPTMSODBCSQLLICENSETERMS=YES", "/log", "`"$logPath`"" -Wait -PassThru -Verb RunAs -WindowStyle Hidden
     
     if ($process.ExitCode -eq 0 -or $process.ExitCode -eq 3010) {{
         Write-Host "Installation completed successfully!"
@@ -276,10 +272,10 @@ if (Test-Path $installerPath) {{
     
     try:
         result = _run_silent(
-            ["powershell", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+            powershell_hidden_argv("-Command", ps_script),
             capture_output=True,
             text=True,
-            timeout=600  # 10 minutes
+            timeout=600,  # 10 minutes
         )
         
         if result.returncode == 0:

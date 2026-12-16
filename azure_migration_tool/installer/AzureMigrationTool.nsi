@@ -32,6 +32,7 @@
 !define MULTIUSER_INSTALLMODE_INSTDIR_REGISTRY_VALUENAME "InstallPath"
 
 !include "MultiUser.nsh"
+!include "nsExec.nsh"
 
 ; ---------------------------------------------------------------------------
 ; Paths (relative to this script's directory)
@@ -88,6 +89,12 @@ Unicode True
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${PRODUCT_EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT "Run ${PRODUCT_NAME} now"
 
+; Run a console tool without flashing cmd.exe (taskkill, icacls, robocopy, msiexec).
+!macro HiddenExecToLog command
+  nsExec::ExecToLog ${command}
+  Pop $0
+!macroend
+
 Function .onInit
   !insertmacro MULTIUSER_INIT
 FunctionEnd
@@ -100,14 +107,14 @@ FunctionEnd
 Function CloseRunningApplication
   DetailPrint "Closing running ${PRODUCT_NAME} processes..."
   ; /F force, /T kill process tree; non-zero when nothing is running — ignore.
-  ExecWait '"$SYSDIR\taskkill.exe" /F /IM "${PRODUCT_EXE}" /T' $0
+  !insertmacro HiddenExecToLog '"$SYSDIR\taskkill.exe" /F /IM "${PRODUCT_EXE}" /T"'
   Sleep 1500
 FunctionEnd
 
 ; Same close logic for the uninstaller binary (must be duplicated for un.*).
 Function un.CloseRunningApplication
   DetailPrint "Closing running ${PRODUCT_NAME} processes..."
-  ExecWait '"$SYSDIR\taskkill.exe" /F /IM "${PRODUCT_EXE}" /T' $0
+  !insertmacro HiddenExecToLog '"$SYSDIR\taskkill.exe" /F /IM "${PRODUCT_EXE}" /T"'
   Sleep 1500
 FunctionEnd
 
@@ -173,26 +180,26 @@ Function PublishSharedMigrationTools
   ${endif}
   CreateDirectory "$COMMONAPPDATA\AzureMigrationTool\tools"
   DetailPrint "Preparing ProgramData migration tools (all users)..."
-  ExecWait '"$WINDIR\System32\icacls.exe" "$COMMONAPPDATA\AzureMigrationTool" /inheritance:e /grant Users:(OI)(CI)M /T' $0
+  !insertmacro HiddenExecToLog '"$WINDIR\System32\icacls.exe" "$COMMONAPPDATA\AzureMigrationTool" /inheritance:e /grant Users:(OI)(CI)M /T"'
   !ifdef HAVE_MARIADB_CLIENT
   IfFileExists "$INSTDIR\tools\mariadb_client\*.*" 0 publish_skip_maria
   DetailPrint "Publishing MariaDB client to ProgramData..."
   CreateDirectory "$COMMONAPPDATA\AzureMigrationTool\tools\mariadb_client"
-  ExecWait '"$WINDIR\System32\robocopy.exe" "$INSTDIR\tools\mariadb_client" "$COMMONAPPDATA\AzureMigrationTool\tools\mariadb_client" /E /IS /IT /R:2 /W:2 /NFL /NDL /NJH /NJS /NC /NS /NP' $0
+  !insertmacro HiddenExecToLog '"$WINDIR\System32\robocopy.exe" "$INSTDIR\tools\mariadb_client" "$COMMONAPPDATA\AzureMigrationTool\tools\mariadb_client" /E /IS /IT /R:2 /W:2 /NFL /NDL /NJH /NJS /NC /NS /NP"'
 publish_skip_maria:
   !endif
   !ifdef HAVE_MARIADB_LEGACY_CLIENT
   IfFileExists "$INSTDIR\tools\mariadb_client_legacy\*.*" 0 publish_skip_maria_legacy
   DetailPrint "Publishing legacy MariaDB client to ProgramData..."
   CreateDirectory "$COMMONAPPDATA\AzureMigrationTool\tools\mariadb_client_legacy"
-  ExecWait '"$WINDIR\System32\robocopy.exe" "$INSTDIR\tools\mariadb_client_legacy" "$COMMONAPPDATA\AzureMigrationTool\tools\mariadb_client_legacy" /E /IS /IT /R:2 /W:2 /NFL /NDL /NJH /NJS /NC /NS /NP' $0
+  !insertmacro HiddenExecToLog '"$WINDIR\System32\robocopy.exe" "$INSTDIR\tools\mariadb_client_legacy" "$COMMONAPPDATA\AzureMigrationTool\tools\mariadb_client_legacy" /E /IS /IT /R:2 /W:2 /NFL /NDL /NJH /NJS /NC /NS /NP"'
 publish_skip_maria_legacy:
   !endif
   !ifdef HAVE_MYDUMPER
   IfFileExists "$INSTDIR\tools\mydumper\mydumper.exe" 0 publish_skip_md
   DetailPrint "Publishing MyDumper to ProgramData..."
   CreateDirectory "$COMMONAPPDATA\AzureMigrationTool\tools\mydumper"
-  ExecWait '"$WINDIR\System32\robocopy.exe" "$INSTDIR\tools\mydumper" "$COMMONAPPDATA\AzureMigrationTool\tools\mydumper" /E /IS /IT /R:2 /W:2 /NFL /NDL /NJH /NJS /NC /NS /NP' $0
+  !insertmacro HiddenExecToLog '"$WINDIR\System32\robocopy.exe" "$INSTDIR\tools\mydumper" "$COMMONAPPDATA\AzureMigrationTool\tools\mydumper" /E /IS /IT /R:2 /W:2 /NFL /NDL /NJH /NJS /NC /NS /NP"'
 publish_skip_md:
   !endif
 FunctionEnd
@@ -224,7 +231,7 @@ Section "MainSection" SEC01
     SetOutPath "$INSTDIR\odbc"
     File "${ODBC_MSI}"
     DetailPrint "Installing ODBC Driver 18 for SQL Server (all users)..."
-    ExecWait '"$SYSDIR\msiexec.exe" /i "$INSTDIR\odbc\msodbcsql18_x64.msi" /quiet IACCEPTMSODBCSQLLICENSETERMS=YES'
+    !insertmacro HiddenExecToLog '"$SYSDIR\msiexec.exe" /i "$INSTDIR\odbc\msodbcsql18_x64.msi" /quiet IACCEPTMSODBCSQLLICENSETERMS=YES'
     SetOutPath "$INSTDIR"
   ${else}
     DetailPrint "Skipping bundled ODBC MSI (per-user install). Install ODBC Driver 18 separately if required."
@@ -237,14 +244,14 @@ Section "MainSection" SEC01
     SetOutPath "$INSTDIR\azurecli"
     File "${AZURECLI_MSI}"
     DetailPrint "Installing Microsoft Azure CLI (az) for blob upload sign-in..."
-    ExecWait '"$SYSDIR\msiexec.exe" /i "$INSTDIR\azurecli\AzureCLI.msi" /quiet /norestart'
+    !insertmacro HiddenExecToLog '"$SYSDIR\msiexec.exe" /i "$INSTDIR\azurecli\AzureCLI.msi" /quiet /norestart'
     SetOutPath "$INSTDIR"
   ${else}
     ; Per-user mode: still attempt MSI (may prompt elevation / fail without admin)
     SetOutPath "$INSTDIR\azurecli"
     File "${AZURECLI_MSI}"
     DetailPrint "Installing Microsoft Azure CLI (az) — may require administrator approval..."
-    ExecWait '"$SYSDIR\msiexec.exe" /i "$INSTDIR\azurecli\AzureCLI.msi" /quiet /norestart' $0
+    !insertmacro HiddenExecToLog '"$SYSDIR\msiexec.exe" /i "$INSTDIR\azurecli\AzureCLI.msi" /quiet /norestart'
     ${if} $0 != 0
       DetailPrint "Azure CLI MSI returned $0. Install manually: winget install Microsoft.AzureCLI"
     ${endif}
@@ -262,7 +269,7 @@ Section "MainSection" SEC01
   SetOutPath "$INSTDIR\tools"
   File "${BCP_MSI}"
   DetailPrint "Installing SQL Server Command Line Utilities (bcp.exe)..."
-  ExecWait '"$SYSDIR\msiexec.exe" /i "$INSTDIR\tools\SqlCmdLnUtils.msi" /quiet /norestart'
+  !insertmacro HiddenExecToLog '"$SYSDIR\msiexec.exe" /i "$INSTDIR\tools\SqlCmdLnUtils.msi" /quiet /norestart'
   SetOutPath "$INSTDIR"
   !endif
 

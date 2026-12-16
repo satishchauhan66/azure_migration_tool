@@ -48,6 +48,25 @@ def _suppress_subprocess_console_windows() -> None:
 
     subprocess.Popen.__init__ = _patched_init  # type: ignore[method-assign]
 
+    def _wrap_no_window(fn):  # type: ignore[no-untyped-def]
+        def _inner(*args, **kwargs):  # type: ignore[no-untyped-def]
+            kwargs.setdefault("creationflags", 0)
+            if not (kwargs["creationflags"] & subprocess.CREATE_NEW_CONSOLE):
+                kwargs["creationflags"] |= _CREATE_NO_WINDOW
+                if kwargs.get("startupinfo") is None:
+                    si = subprocess.STARTUPINFO()
+                    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                    si.wShowWindow = 0
+                    kwargs["startupinfo"] = si
+            return fn(*args, **kwargs)
+
+        return _inner
+
+    subprocess.run = _wrap_no_window(subprocess.run)  # type: ignore[method-assign]
+    subprocess.call = _wrap_no_window(subprocess.call)  # type: ignore[method-assign]
+    subprocess.check_call = _wrap_no_window(subprocess.check_call)  # type: ignore[method-assign]
+    subprocess.check_output = _wrap_no_window(subprocess.check_output)  # type: ignore[method-assign]
+
 
 _suppress_subprocess_console_windows()
 

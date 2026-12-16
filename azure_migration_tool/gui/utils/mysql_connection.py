@@ -248,9 +248,15 @@ def _ensure_mysql_packages() -> None:
     logger.info(
         "MySQL/MariaDB drivers missing; installing into %s ...", sys.executable
     )
-    subprocess.check_call(
+    try:
+        from src.utils.subprocess_utils import run_silent
+    except ImportError:
+        from azure_migration_tool.src.utils.subprocess_utils import run_silent
+
+    run_silent(
         [sys.executable, "-m", "pip", "install", "mariadb", "pymysql", "-q"],
         timeout=300,
+        check=True,
     )
 
 
