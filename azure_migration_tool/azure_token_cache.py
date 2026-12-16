@@ -108,7 +108,8 @@ _BROKER_INTERACTIVE_TIMEOUT_SECONDS = 180
 
 _broker_lock = threading.Lock()
 _broker_credentials: Dict[Tuple[Optional[str], Optional[str]], Any] = {}
-_broker_token_cache: Dict[Tuple[Optional[str], Optional[str]], Tuple[float, str]] = {}
+_broker_token_cache: Dict[Tuple[str, Optional[str], Optional[str]], Tuple[float, str]] = {}
+_mysql_browser_credentials: Dict[str, Any] = {}
 
 
 def _sql_cache_persistence_options() -> Optional[Any]:
@@ -139,7 +140,7 @@ def _get_broker_credential(username: Optional[str], tenant_id: Optional[str]) ->
         "client_id": SQL_TOOLS_CLIENT_ID,
         "parent_window_handle": _foreground_window_handle(),
         "additionally_allowed_tenants": ["*"],
-        "use_default_broker_account": True,
+        "use_default_broker_account": not username,
         "timeout": _BROKER_INTERACTIVE_TIMEOUT_SECONDS,
     }
     options = _sql_cache_persistence_options()
@@ -595,14 +596,14 @@ class AzureTokenCache:
                 if username and a.get("username", "").lower() == username.lower():
                     match = a
                     break
-            result = self.app.acquire_token_silent(
-                scopes=[scope], account=match or accounts[0]
-            )
+            account = match or (accounts[0] if not username else None)
+            result = self.app.acquire_token_silent(scopes=[scope], account=account) if account else None
             if result and "access_token" in result:
                 if not result.get("expires_on"):
                     result["expires_on"] = time.time() + result.get("expires_in", 3600)
-                self._username = username
-                self._cached_token = result
+                if scope == SQL_DATABASE_SCOPE:
+                    self._username = username
+                    self._cached_token = result
                 self._save_cache()
                 return result["access_token"]
 
@@ -619,8 +620,9 @@ class AzureTokenCache:
         if result and "access_token" in result:
             if not result.get("expires_on"):
                 result["expires_on"] = time.time() + result.get("expires_in", 3600)
-            self._username = username
-            self._cached_token = result
+            if scope == SQL_DATABASE_SCOPE:
+                self._username = username
+                self._cached_token = result
             self._save_cache()
             return result["access_token"]
         raise RuntimeError(
@@ -758,7 +760,7 @@ def get_cached_token_silent(
     if cli:
         return cli
 
-    key = (username or None, tenant_id or None)
+    key = (SQL_DATABASE_SCOPE, username or None, tenant_id or None)
     now = time.time()
     with _broker_lock:
         hit = _broker_token_cache.get(key)
@@ -807,6 +809,33 @@ def get_token_device_code(
         return None
 
 
+def get_mysql_mfa_token(scope: str, user: str, log=None) -> Optional[str]:
+    """Use the same work account for MySQL and optional ARM group discovery."""
+    hint = user.strip() if "@" in user else ""
+    with _broker_lock:
+        browser = _mysql_browser_credentials.get(hint)
+    if browser is None:
+        token = get_aad_token_via_broker(scope, hint or None, None, log)
+        if token:
+            return token
+    # Machines without Windows broker support can still use browser MFA without az.
+    from azure.identity import InteractiveBrowserCredential
+
+    with _broker_lock:
+        browser = _mysql_browser_credentials.get(hint)
+        if browser is None:
+            browser = InteractiveBrowserCredential(
+                client_id=AZURE_CLIENT_ID, login_hint=hint or None,
+                timeout=_BROKER_INTERACTIVE_TIMEOUT_SECONDS,
+            )
+            _mysql_browser_credentials[hint] = browser
+        try:
+            return browser.get_token(scope).token
+        except Exception:
+            _mysql_browser_credentials.pop(hint, None)
+            raise
+
+
 def get_mysql_aad_access_token(
     auth: str,
     user: str = "",
@@ -821,19 +850,8 @@ def get_mysql_aad_access_token(
     token: Optional[str] = None
     if auth_l == "azure_cli":
         token = get_token_via_azure_cli(MYSQL_DATABASE_SCOPE)
-        if not token:
-            token = get_aad_token_via_broker(MYSQL_DATABASE_SCOPE, None, None, log)
     elif auth_l == "entra_mfa":
-        login_hint = (user or "").strip() if "@" in (user or "") else None
-        token = get_token_via_azure_cli(MYSQL_DATABASE_SCOPE)
-        if not token and login_hint:
-            token = get_aad_token_via_broker(
-                MYSQL_DATABASE_SCOPE, login_hint, None, log
-            )
-        if not token:
-            token = get_aad_token_via_broker(
-                MYSQL_DATABASE_SCOPE, login_hint, None, log
-            )
+        token = get_mysql_mfa_token(MYSQL_DATABASE_SCOPE, user or "", log)
     elif auth_l == "device_code":
         if not (user or "").strip() or "@" not in (user or ""):
             raise ValueError(
@@ -857,6 +875,12 @@ def get_mysql_aad_access_token(
 def clear_token_cache():
     """Clear the cached token (force re-authentication on next call)."""
     global _token_cache
+    with _broker_lock:
+        _mysql_browser_credentials.clear()
+        _broker_credentials.clear()
+        _broker_token_cache.clear()
+    with _cli_lock:
+        _cli_token_cache.clear()
     if _token_cache:
         _token_cache.clear_cache()
 

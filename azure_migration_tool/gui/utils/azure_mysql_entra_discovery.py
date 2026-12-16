@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import List, Optional
 
 logger = logging.getLogger(__name__)
@@ -17,7 +18,51 @@ def azure_mysql_server_name_from_host(host: str) -> Optional[str]:
     if not h.endswith(suffix):
         return None
     name = h[: -len(suffix)].strip()
-    return name or None
+    return name if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", name) else None
+
+
+def list_entra_admin_logins_with_mfa(host: str, email: str) -> List[str]:
+    """Look up this server across visible subscriptions, without requiring Azure CLI."""
+    server = azure_mysql_server_name_from_host(host)
+    if not server or "@" not in email:
+        return []
+    try:
+        import requests
+        try:
+            from azure_token_cache import get_mysql_mfa_token
+        except ImportError:
+            from azure_migration_tool.azure_token_cache import get_mysql_mfa_token
+
+        arm = "https://management.azure.com"
+        token = get_mysql_mfa_token(f"{arm}/.default", email)
+        if not token:
+            return []
+        headers = {"Authorization": f"Bearer {token}"}
+        result = requests.post(
+            f"{arm}/providers/Microsoft.ResourceGraph/resources?api-version=2022-10-01",
+            headers=headers,
+            json={
+                "query": "Resources | where type =~ 'Microsoft.DBforMySQL/flexibleServers' "
+                         f"and name =~ '{server}' | project id",
+                "options": {"resultFormat": "objectArray"},
+            },
+            timeout=12,
+        )
+        result.raise_for_status()
+        rows = result.json().get("data", [])
+        if len(rows) != 1:
+            return []
+        resource_id = rows[0]["id"]
+        result = requests.get(
+            f"{arm}{resource_id}/administrators?api-version=2024-12-30",
+            headers=headers, timeout=12,
+        )
+        result.raise_for_status()
+        return [row["properties"]["login"].strip() for row in result.json().get("value", [])
+                if row.get("properties", {}).get("login")]
+    except Exception as exc:
+        logger.debug("Optional MySQL administrator lookup unavailable: %s", exc)
+        return []
 
 
 def list_entra_admin_logins_from_azure(host: str) -> List[str]:
@@ -61,7 +106,7 @@ def list_entra_admin_logins_from_azure(host: str) -> List[str]:
                 "-o",
                 "json",
             ),
-            timeout=90,
+            timeout=15,
         )
         if rc != 0 or not stdout:
             return []
@@ -86,7 +131,7 @@ def list_entra_admin_logins_from_azure(host: str) -> List[str]:
                 "-o",
                 "json",
             ),
-            timeout=90,
+            timeout=15,
         )
         if rc2 != 0 or not stdout2:
             return []
@@ -167,9 +212,11 @@ def _saved_entra_logins_for_host(host: str) -> List[str]:
         srv = (row.get("server") or "").strip().split(",")[0].strip().lower()
         if srv != host_key:
             continue
-        for key in ("entra_user", "user"):
+        if row.get("auth") not in ("entra_mfa", "azure_cli", "device_code"):
+            continue
+        for key in ("entra_login", "user"):
             name = (row.get(key) or "").strip()
-            if not name or name.lower() == "mysqladmin":
+            if not name or "@" in name or name.lower() == "mysqladmin":
                 continue
             lk = name.lower()
             if lk in seen:
@@ -218,22 +265,10 @@ def mysql_login_for_entra_identity(
         if name.casefold() == lower:
             return name
 
-    group_logins = [n for n in cfg if "@" not in n]
-    user_logins = [n for n in cfg if "@" in n]
-
-    if group_logins and not user_logins:
+    # Never substitute another person's UPN or guess between multiple groups.
+    group_logins = list(dict.fromkeys(n for n in cfg if "@" not in n))
+    if len(group_logins) == 1:
         return group_logins[0]
-    if len(cfg) == 1:
-        return cfg[0]
-
-    cli = (cli_upn or "").strip()
-    if cli:
-        for name in cfg:
-            if name.casefold() == cli.casefold():
-                return name
-        if group_logins:
-            return group_logins[0]
-
     return u
 
 
@@ -244,6 +279,7 @@ def pick_mysql_entra_login_name(
     sql_admin_user: str = "",
     sql_admin_password: str = "",
     port: int = 3306,
+    auth: str = "",
 ) -> str:
     """
     Choose the MySQL username for Entra token auth.
@@ -260,10 +296,12 @@ def pick_mysql_entra_login_name(
 
     u = (user or "").strip()
 
-    configured = list_entra_admin_logins_from_azure(host)
-    for name in _saved_entra_logins_for_host(host):
-        if name not in configured:
-            configured.append(name)
+    if u and "@" not in u and not _looks_like_windows_sam_name(u):
+        return u
+    configured = (list_entra_admin_logins_with_mfa(host, u) if auth == "entra_mfa"
+                  else list_entra_admin_logins_from_azure(host))
+    if not configured and not auth:
+        configured = _saved_entra_logins_for_host(host)
     if not configured and host:
         stubs = list_entra_mysql_user_stubs(
             host, port, sql_admin_user, sql_admin_password
@@ -271,22 +309,12 @@ def pick_mysql_entra_login_name(
         if stubs:
             configured = stubs
 
-    cli_upn = _azure_cli_upn()
-
     if "@" in u:
-        return mysql_login_for_entra_identity(u, configured, cli_upn=cli_upn)
+        return mysql_login_for_entra_identity(u, configured)
 
-    if u and not _looks_like_windows_sam_name(u):
-        return u
-
-    if configured:
-        if cli_upn and cli_upn in configured:
-            return cli_upn
-        # Group admin (or sole configured login): use server-configured Entra name.
-        return configured[0]
-
+    cli_upn = _azure_cli_upn()
     if "@" in cli_upn:
-        return cli_upn
+        return mysql_login_for_entra_identity(cli_upn, configured)
     if u and _looks_like_windows_sam_name(u):
         raise ValueError(
             f"Microsoft Entra sign-in for MySQL requires your work email (UPN), not '{u}'. "

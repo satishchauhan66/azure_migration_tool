@@ -11,7 +11,7 @@ from src.utils.app_update import (
 
 def test_version_tuple_ordering() -> None:
     assert version_tuple("1.0.0") < version_tuple("1.0.1")
-    assert version_tuple("1.5.0") < version_tuple("1.5.99")
+    assert version_tuple("1.6.0") < version_tuple("1.5.99")
     assert version_tuple("build/2.0.10") > version_tuple("1.9.9")
     assert version_tuple("v2.1.0 (main)") == version_tuple("2.1.0")
 

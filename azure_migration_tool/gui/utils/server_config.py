@@ -139,7 +139,7 @@ def _server_entries_match(
         return False
     if t in ("db2", "mysql", "mariadb"):
         return (
-            (srv.get("port") or "").strip() == (port or "").strip()
+            str(srv.get("port") or "").strip() == str(port or "").strip()
             and (srv.get("database") or "").strip() == (database or "").strip()
             and (srv.get("schema") or "").strip() == (schema or "").strip()
         )
@@ -155,7 +155,8 @@ def save_server_config(
     db_type: Optional[str] = None,
     port: Optional[str] = None,
     database: Optional[str] = None,
-    schema: Optional[str] = None
+    schema: Optional[str] = None,
+    entra_login: Optional[str] = None,
 ) -> bool:
     """
     Save a server configuration.
@@ -170,6 +171,7 @@ def save_server_config(
         port: Port number (especially for DB2)
         database: Database name
         schema: Schema name (especially for DB2)
+        entra_login: Optional MySQL group or alias, separate from the work email
     
     Returns:
         True if saved successfully, False otherwise
@@ -214,6 +216,8 @@ def save_server_config(
             "device_code",
         ) and db_l in ("mysql", "mariadb"):
             server_config["entra_user"] = (user or "").strip()
+            if entra_login:
+                server_config["entra_login"] = entra_login.strip()
         
         if existing_index is not None:
             # Update existing

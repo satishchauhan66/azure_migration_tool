@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -48,6 +49,7 @@ class MysqlEndpoint:
     database: str
     use_ssl: bool = False
     auth: str = "sql"
+    entra_login: str = ""
 
 
 def _is_azure_mysql_host(host: str) -> bool:
@@ -78,6 +80,7 @@ def materialize_mysql_endpoint(
             use_ssl=use_ssl,
             log=log,
             port=int(ep.port),
+            entra_login=ep.entra_login,
         )
     return MysqlEndpoint(
         host=ep.host,
@@ -87,6 +90,7 @@ def materialize_mysql_endpoint(
         database=ep.database,
         use_ssl=use_ssl,
         auth=auth,
+        entra_login=ep.entra_login,
     )
 
 
@@ -132,76 +136,40 @@ def _write_defaults_file(
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def test_mysql_endpoint(ep: MysqlEndpoint, *, timeout: int = 30) -> Tuple[bool, str]:
-    """Return (ok, message) using pymysql or mariadb connector."""
-    ep = materialize_mysql_endpoint(ep)
-    errors: List[str] = []
-    entra = (ep.auth or "sql").strip().lower() in MYSQL_ENTRA_AUTHS
-    drivers = ("pymysql", "mariadb") if entra else ("mariadb", "pymysql")
+def _connect_endpoint(ep: MysqlEndpoint, timeout: int, log=None, on_login=None):
+    try:
+        from gui.utils.mysql_connection import connect_to_mysql_mariadb
+    except ImportError:
+        from azure_migration_tool.gui.utils.mysql_connection import connect_to_mysql_mariadb
 
-    for driver in drivers:
-        if driver == "mariadb":
-            try:
-                import mariadb
-            except ImportError:
-                errors.append("mariadb package not installed")
-                continue
-            try:
-                kwargs = {
-                    "host": ep.host.strip(),
-                    "port": int(ep.port),
-                    "user": ep.user.strip(),
-                    "password": ep.password or "",
-                    "database": ep.database.strip(),
-                    "connect_timeout": int(timeout),
-                }
-                if ep.use_ssl:
-                    kwargs["ssl"] = True
-                conn = mariadb.connect(**kwargs)
-                cur = conn.cursor()
-                cur.execute("SELECT VERSION()")
-                row = cur.fetchone()
-                cur.close()
-                conn.close()
-                ver = row[0] if row else "unknown"
-                return True, f"Connected (mariadb connector). Server version: {ver}"
-            except Exception as e:
-                errors.append(f"mariadb: {e}")
-            continue
+    return connect_to_mysql_mariadb(
+        host=ep.host, port=ep.port, database=ep.database, user=ep.user,
+        password=ep.password, auth=ep.auth, timeout=timeout, use_ssl=ep.use_ssl,
+        entra_login=ep.entra_login, logger_obj=log, on_login=on_login,
+    )
 
-        try:
-            import pymysql
-        except ImportError:
-            errors.append("pymysql package not installed")
-            continue
-        try:
-            ssl = {"ssl": {}} if ep.use_ssl else None
-            conn = pymysql.connect(
-                host=ep.host.strip(),
-                port=int(ep.port),
-                user=ep.user.strip(),
-                password=ep.password or "",
-                database=ep.database.strip(),
-                connect_timeout=int(timeout),
-                charset="utf8mb4",
-                ssl=ssl,
-            )
-            cur = conn.cursor()
+
+def test_mysql_endpoint(
+    ep: MysqlEndpoint, *, timeout: int = 30, log: Optional[Callable[[str], None]] = None,
+) -> Tuple[bool, str]:
+    """Use the same login as Refresh and keep the verified mapping for all workers."""
+    def verified(name):
+        ep.entra_login = name
+
+    try:
+        conn = _connect_endpoint(ep, timeout, log, verified)
+        with closing(conn), closing(conn.cursor()) as cur:
             cur.execute("SELECT VERSION()")
             row = cur.fetchone()
-            cur.close()
-            conn.close()
-            ver = row[0] if row else "unknown"
-            return True, f"Connected (pymysql). Server version: {ver}"
-        except Exception as e:
-            errors.append(f"pymysql: {e}")
-
-    return False, "Failed to connect.\n" + "\n".join(errors)
+        return True, f"Connected. Server version: {row[0] if row else 'unknown'}"
+    except Exception as exc:
+        return False, str(exc)
 
 
-def estimate_mysql_database_bytes(ep: MysqlEndpoint, *, timeout: int = 60) -> int:
+def estimate_mysql_database_bytes(
+    ep: MysqlEndpoint, *, timeout: int = 60, log: Optional[Callable[[str], None]] = None,
+) -> int:
     """Approximate on-disk data+index bytes for a database (information_schema)."""
-    ep = materialize_mysql_endpoint(ep)
     db = (ep.database or "").strip()
     if not db:
         return 0
@@ -210,53 +178,11 @@ def estimate_mysql_database_bytes(ep: MysqlEndpoint, *, timeout: int = 60) -> in
         "FROM information_schema.tables WHERE table_schema = %s"
     )
 
-    def _read(conn) -> int:
-        cur = conn.cursor()
-        cur.execute(sql, (db,))
-        row = cur.fetchone()
-        cur.close()
-        if not row or row[0] is None:
-            return 0
-        return int(row[0])
-
     try:
-        import mariadb
-
-        kwargs = dict(
-            host=ep.host.strip(),
-            port=int(ep.port),
-            user=ep.user.strip(),
-            password=ep.password or "",
-            database=ep.database.strip(),
-            connect_timeout=int(timeout),
-        )
-        if ep.use_ssl:
-            kwargs["ssl"] = True
-        conn = mariadb.connect(**kwargs)
-        try:
-            return _read(conn)
-        finally:
-            conn.close()
-    except Exception:
-        pass
-    try:
-        import pymysql
-
-        ssl = {"ssl": {}} if ep.use_ssl else None
-        conn = pymysql.connect(
-            host=ep.host.strip(),
-            port=int(ep.port),
-            user=ep.user.strip(),
-            password=ep.password or "",
-            database=ep.database.strip(),
-            connect_timeout=int(timeout),
-            charset="utf8mb4",
-            ssl=ssl,
-        )
-        try:
-            return _read(conn)
-        finally:
-            conn.close()
+        with closing(_connect_endpoint(ep, timeout, log)) as conn, closing(conn.cursor()) as cur:
+            cur.execute(sql, (db,))
+            row = cur.fetchone()
+            return int(row[0] or 0) if row else 0
     except Exception:
         return 0
 
@@ -327,6 +253,7 @@ def preflight(
     opts: MydumperOptions,
     *,
     test_target: bool = True,
+    log: Optional[Callable[[str], None]] = None,
 ) -> Tuple[bool, List[str]]:
     lines: List[str] = []
     lines.append(f"Engine: {migration_engine_label()}")
@@ -350,7 +277,7 @@ def preflight(
     lines.append(
         f"Source server/database: {source.host.strip()} / `{source.database.strip()}`"
     )
-    ok_src, msg_src = test_mysql_endpoint(source)
+    ok_src, msg_src = test_mysql_endpoint(source, log=log)
     lines.append(f"Source: {'OK' if ok_src else 'FAIL'} — {msg_src}")
 
     legacy_dump_ok = True
@@ -379,7 +306,7 @@ def preflight(
         lines.append(
             f"Target server/database: {target.host.strip()} / `{target.database.strip()}`"
         )
-        ok_tgt, msg_tgt = test_mysql_endpoint(target)
+        ok_tgt, msg_tgt = test_mysql_endpoint(target, log=log)
         lines.append(f"Target: {'OK' if ok_tgt else 'FAIL'} — {msg_tgt}")
         if (
             source.database.strip().lower() != target.database.strip().lower()

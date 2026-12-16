@@ -35,7 +35,7 @@
   "restore_target": {
     "server": "myserver.database.windows.net",
     "auth": "entra_mfa",
-    "user": "",
+    "user": "restore-operator@example.com",
     "password": "",
     "target_managed_instance": true
   },

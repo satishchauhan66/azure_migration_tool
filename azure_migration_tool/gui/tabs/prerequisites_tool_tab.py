@@ -59,8 +59,7 @@ class PrerequisitesToolTab:
         self._rows: Dict[str, Dict[str, Any]] = {}
         self._results: Dict[str, Any] = {}
         self._check_executor: Optional[ThreadPoolExecutor] = None
-        self._in_flight: set[str] = set()
-        self._check_lock = threading.Lock()
+        self._in_flight: Dict[str, Any] = {}
         self._create_widgets()
 
     def set_project_path(self, _project_path: Optional[str]) -> None:
@@ -199,16 +198,22 @@ class PrerequisitesToolTab:
             "unc",
             "overall",
         )
-        self.tree = ttk.Treeview(table_frame, columns=cols, show="headings", height=12)
+        self.tree = ttk.Treeview(
+            table_frame, columns=cols, show="headings", height=12,
+            displaycolumns=(
+                "label", "src", "dest", "container", "src_st", "unc",
+                "src_blob", "dest_st", "dest_blob", "overall",
+            ),
+        )
         headings = {
             "label": "Label",
             "src": "Source",
             "dest": "Destination",
             "container": "Blob container",
-            "src_st": "Src",
-            "dest_st": "Dest",
-            "src_blob": "UNC→Blob",
-            "dest_blob": "Dest blob",
+            "src_st": "1 Backup",
+            "dest_st": "3 Dest SQL",
+            "src_blob": "2 Upload",
+            "dest_blob": "3 SQL read",
             "unc": "Src UNC",
             "overall": "Overall",
         }
@@ -217,12 +222,12 @@ class PrerequisitesToolTab:
             "src": 120,
             "dest": 120,
             "container": 80,
-            "src_st": 40,
-            "dest_st": 40,
-            "src_blob": 52,
-            "dest_blob": 56,
-            "unc": 48,
-            "overall": 52,
+            "src_st": 74,
+            "dest_st": 84,
+            "src_blob": 72,
+            "dest_blob": 84,
+            "unc": 65,
+            "overall": 140,
         }
         for c in cols:
             self.tree.heading(c, text=headings[c])
@@ -259,7 +264,10 @@ class PrerequisitesToolTab:
         src = f"{row.get('src_server', '')}/{row.get('src_db', '')}"
         dest = f"{row.get('dest_server', '')}/{row.get('dest_db', '')}"
         cont = row.get("blob_container") or self._blob_defaults().get("blob_container", "")
-        if res:
+        if res and res.timeout_stage:
+            src_st = dest_st = sb = db = unc_st = "—"
+            overall = f"Timeout: {res.blocked_step}"
+        elif res:
             src_st = "OK" if res.src_ok and getattr(res, "src_backup_ok", True) else "FAIL"
             if not res.dest_ok:
                 dest_st = "FAIL"
@@ -268,7 +276,7 @@ class PrerequisitesToolTab:
             else:
                 dest_st = "OK"
             sb = "OK" if res.src_blob_ok else "FAIL"
-            db = "OK" if res.dest_blob_ok else "FAIL"
+            db = "SKIP" if res.dest_blob_ok is None else ("OK" if res.dest_blob_ok else "FAIL")
             if res.unc_ok is None:
                 unc_st = "—"
             elif res.unc_ok and str(res.unc_detail or "").upper() == "WARN":
@@ -277,7 +285,7 @@ class PrerequisitesToolTab:
                 unc_st = "OK"
             else:
                 unc_st = "FAIL"
-            overall = "PASS" if res.passed else "FAIL"
+            overall = "PASS" if res.passed else f"FAIL: {res.blocked_step}"
             if res.warnings:
                 overall = overall + "*"
         else:
@@ -359,13 +367,19 @@ class PrerequisitesToolTab:
                     else ("OK" if res.dest_ok else "FAIL")
                 )
                 rec["check_src_blob"] = "OK" if res.src_blob_ok else "FAIL"
-                rec["check_dest_blob"] = "OK" if res.dest_blob_ok else "FAIL"
+                rec["check_dest_blob"] = (
+                    "SKIP" if res.dest_blob_ok is None else ("OK" if res.dest_blob_ok else "FAIL")
+                )
                 rec["check_unc"] = (
                     "—"
                     if res.unc_ok is None
-                    else ("OK" if res.unc_ok else "WARN")
+                    else ("OK" if res.unc_ok else "FAIL")
                 )
                 rec["check_overall"] = "PASS" if res.passed else "FAIL"
+                rec["check_blocked_step"] = res.blocked_step
+                if res.timeout_stage:
+                    for key in ("check_src", "check_src_backup", "check_dest", "check_src_blob", "check_dest_blob", "check_unc"):
+                        rec[key] = "—"
                 if res.warnings:
                     rec["check_warnings"] = " | ".join(res.warnings[:5])
             records.append(rec)
@@ -435,6 +449,7 @@ class PrerequisitesToolTab:
             merged = merge_row_with_defaults(data, self._blob_defaults())
             self._normalize_row_backup_fields(merged)
             self._rows[iid] = merged
+            self._in_flight.pop(iid, None)
             self._results.pop(iid, None)
             self._refresh_tree_row(iid)
 
@@ -496,18 +511,21 @@ class PrerequisitesToolTab:
         timeout = self._check_timeout_sec()
         pool = self._ensure_check_executor()
         queued: List[str] = []
-        with self._check_lock:
-            for rid in iids:
-                if rid not in self._rows or rid in self._in_flight:
-                    continue
-                self._in_flight.add(rid)
-                queued.append(rid)
+        for rid in iids:
+            if rid not in self._rows or rid in self._in_flight:
+                continue
+            self._results.pop(rid, None)
+            self._refresh_tree_row(rid)
+            row = dict(self._rows[rid])
+            row["backup_unc_path"] = self._migration_backup_unc(row)
+            row["_skip_unc_probe"] = skip_unc
+            fut = pool.submit(run_row_prerequisites_bounded, row, None, timeout_sec=timeout)
+            self._in_flight[rid] = fut
+            queued.append(rid)
+            fut.add_done_callback(lambda f, r=rid: self.frame.after(0, lambda: self._finish_check_row(f, r)))
         if not queued:
             self.status_var.set("Selected row(s) already checking — wait or pick others.")
             return
-        for rid in queued:
-            fut = pool.submit(self._check_one_row, rid, skip_unc, timeout)
-            fut.add_done_callback(lambda f, r=rid: self.frame.after(0, lambda: self._finish_check_row(f, r)))
         self.cancel_btn.config(state=tk.NORMAL)
         mode = "fast" if skip_unc else "full"
         self.status_var.set(
@@ -515,32 +533,24 @@ class PrerequisitesToolTab:
             f"{len(self._in_flight)} in flight…"
         )
 
-    def _check_one_row(
-        self, row_id: str, skip_unc: bool, timeout_sec: int
-    ) -> Optional[tuple[str, Any]]:
-        row = dict(self._rows.get(row_id) or {})
-        if not row:
-            return None
-        if skip_unc:
-            row["_skip_unc_probe"] = True
-        return row_id, run_row_prerequisites_bounded(row, None, timeout_sec=timeout_sec)
-
     def _finish_check_row(self, fut: Any, row_id: str) -> None:
-        with self._check_lock:
-            self._in_flight.discard(row_id)
-            inflight = len(self._in_flight)
+        # Ignore a cancelled check or a result for a row edited while it ran.
+        if self._in_flight.get(row_id) is not fut:
+            return
+        self._in_flight.pop(row_id)
+        inflight = len(self._in_flight)
         try:
-            pair = fut.result()
+            res = fut.result()
         except Exception as ex:
             self.status_var.set(f"Check error: {str(ex)[:120]}")
-            pair = None
-        if pair:
-            rid, res = pair
-            if res is not None:
-                self._results[rid] = res
-                self._refresh_tree_row(rid)
-                if rid in self.tree.selection():
-                    self._on_select(None)
+            if not inflight:
+                self.cancel_btn.config(state=tk.DISABLED)
+            return
+        if row_id in self._rows:
+            self._results[row_id] = res
+            self._refresh_tree_row(row_id)
+            if row_id in self.tree.selection():
+                self._on_select(None)
         if inflight == 0:
             self.cancel_btn.config(state=tk.DISABLED)
             fails = sum(1 for r in self._results.values() if not getattr(r, "passed", False))
@@ -553,15 +563,12 @@ class PrerequisitesToolTab:
             self.status_var.set(f"{inflight} row check(s) still running…")
 
     def _cancel_checks(self) -> None:
-        with self._check_lock:
-            pending = len(self._in_flight)
-        if pending == 0:
+        if not self._in_flight:
             return
         if self._check_executor is not None:
             self._check_executor.shutdown(wait=False, cancel_futures=True)
             self._check_executor = None
-        with self._check_lock:
-            self._in_flight.clear()
+        self._in_flight.clear()
         self.cancel_btn.config(state=tk.DISABLED)
         self.status_var.set(
             "Cancelled queued checks. In-flight ODBC calls may run until their timeout."
@@ -696,22 +703,19 @@ class PrerequisitesToolTab:
             if not res:
                 not_checked.append(str(label))
             elif not res.passed:
-                failed.append(str(label))
+                failed.append(f"{label} — {res.blocked_step}")
             configs.append(row)
         if not configs:
             return
-        if not_checked:
-            if not messagebox.askyesno(
-                "Migration",
-                f"{len(not_checked)} row(s) were not quick-checked.\nStart migration anyway?",
-            ):
-                return
-        elif failed:
-            if not messagebox.askyesno(
-                "Migration",
-                f"{len(failed)} row(s) did not pass quick check.\nStart migration anyway?",
-            ):
-                return
+        if not_checked or failed:
+            reasons = [f"Failed: {label}" for label in failed]
+            reasons.extend(f"Not checked or still running: {label}" for label in not_checked)
+            messagebox.showerror(
+                "Migration blocked",
+                "Quick check must pass for every selected row. Select a row to see the failed step.\n\n"
+                + "\n".join(reasons[:12]),
+            )
+            return
         try:
             from azure_migration_tool.src.orchestration.job_defaults import (
                 prepare_job_with_defaults,

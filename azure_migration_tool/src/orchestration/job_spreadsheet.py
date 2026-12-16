@@ -327,6 +327,15 @@ def backup_unc_from_prerequisite_row(row: Dict[str, Any]) -> str:
     return ""
 
 
+def prerequisite_target_mi(row: Dict[str, Any]) -> bool:
+    """Use the same MI capability checks during preflight and restore."""
+    for key in ("dest_managed_instance", "target_mi", "target_managed_instance"):
+        parsed = _parse_bool(row.get(key))
+        if parsed is not None:
+            return parsed
+    return True  # Match the worker spreadsheet default.
+
+
 def _prerequisite_row_to_canonical(row: Dict[str, Any]) -> Dict[str, str]:
     """Map a Prerequisites tool row to worker job spreadsheet columns."""
     mapped: Dict[str, str] = {c: "" for c in CANONICAL_COLUMNS}
@@ -344,15 +353,12 @@ def _prerequisite_row_to_canonical(row: Dict[str, Any]) -> Dict[str, str]:
     mapped["restore_auth"] = cell("dest_auth") or "entra_mfa"
     mapped["restore_user"] = cell("dest_user")
     mapped["restore_password"] = cell("dest_password")
-    mi = row.get("dest_managed_instance")
-    if mi is None:
-        mi = row.get("target_mi")
-    parsed_mi = _parse_bool(mi)
-    if parsed_mi is not None:
-        mapped["restore_target_mi"] = str(parsed_mi).lower()
+    mapped["restore_target_mi"] = str(prerequisite_target_mi(row)).lower()
     blob_url = cell("blob_account_url")
     blob_container = cell("blob_container")
-    blob_auth = cell("blob_auth_mode")
+    blob_auth = cell("blob_auth_mode").lower()
+    if blob_auth in ("mi", "managed identity"):
+        blob_auth = "managed_identity"
     blob_conn = cell("blob_connection_string")
     if blob_url or blob_container or blob_auth or blob_conn:
         mapped["blob_use_saved_settings"] = "false"
@@ -386,6 +392,8 @@ def prerequisite_row_to_job(
     blob = job.setdefault("blob", {})
     if isinstance(blob, dict):
         blob["use_profile"] = False
+        if blob.get("auth_mode") != "managed_identity" and row.get("blob_connection_string"):
+            blob["connection_string"] = _cell_str(row["blob_connection_string"])
     env = (str(row.get("environment") or row.get("profile") or "")).strip()
     if env:
         job["environment"] = env

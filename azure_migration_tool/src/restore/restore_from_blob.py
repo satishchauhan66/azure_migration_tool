@@ -19,6 +19,7 @@ import re
 import time
 import logging
 import threading
+from contextlib import closing
 from dataclasses import dataclass
 from typing import Optional, Dict, Any, List, Tuple, Callable
 
@@ -1449,6 +1450,20 @@ def run_test_blob_sdk_read(
         return result
 
 
+def _read_blob_headers(cur, url_clauses: str) -> Tuple[List[str], List[Any]]:
+    """Drain every result set so a late SQL error cannot be mistaken for success."""
+    cur.execute(f"RESTORE HEADERONLY FROM {url_clauses}")
+    columns, rows = [], []
+    while True:
+        if cur.description:
+            names = [d[0] for d in cur.description]
+            batch = cur.fetchall()
+            if not columns:
+                columns, rows = names, batch
+        if not cur.nextset():
+            return columns, rows
+
+
 def run_test_blob_headeronly_via_sql_odbc(
     server: str,
     auth: str,
@@ -1461,6 +1476,8 @@ def run_test_blob_headeronly_via_sql_odbc(
     target_managed_instance: bool = False,
     blob_auth_mode: str = "connection_string",
     storage_account_url: str = "",
+    *,
+    synthetic_probe: bool = False,
 ) -> Dict[str, Any]:
     """
     Same path as RESTORE FROM URL: ODBC to SQL Server, CREATE CREDENTIAL, then
@@ -1488,6 +1505,9 @@ def run_test_blob_headeronly_via_sql_odbc(
         result["error"] = f"Backup module not available: {e}"
         return result
 
+    if synthetic_probe and not re.fullmatch(r"_amt-tool/sql-read-[0-9a-f]{32}\.bak", blob_path):
+        result["error"] = "Invalid temporary connectivity probe path."
+        return result
     prep_err, ctx = _prepare_blob_restore_urls(
         blob_path=blob_path,
         container=container,
@@ -1507,6 +1527,7 @@ def run_test_blob_headeronly_via_sql_odbc(
     restore_urls = ctx["restore_urls"]
     result["stripes"] = len(ctx["stripe_paths"])
 
+    conn = cur = None
     try:
         try:
             from ..utils.database import connect_to_database, pick_sql_driver
@@ -1524,10 +1545,10 @@ def run_test_blob_headeronly_via_sql_odbc(
             driver=driver,
             auth=auth or "windows",
             password=password,
-            timeout=120,
+            timeout=20 if synthetic_probe else 120,
             logger=logger,
         )
-        conn.timeout = 0
+        conn.timeout = 30 if synthetic_probe else 0
         conn.autocommit = True
         cur = conn.cursor()
 
@@ -1539,11 +1560,6 @@ def run_test_blob_headeronly_via_sql_odbc(
             if mi_err:
                 result["error"] = redact_sensitive_text(mi_err)
                 log(mi_err)
-                try:
-                    cur.close()
-                    conn.close()
-                except Exception:
-                    pass
                 return result
 
         _ensure_sql_blob_credential(
@@ -1557,20 +1573,21 @@ def run_test_blob_headeronly_via_sql_odbc(
         )
 
         url_clauses = ", ".join(f"URL = N'{_esc_sql(u)}'" for u in restore_urls)
-        header_sql = f"RESTORE HEADERONLY FROM {url_clauses}"
         log("Running RESTORE HEADERONLY FROM URL … (read-only; same blob access path as RESTORE DATABASE)")
         t0 = time.perf_counter()
-        cur.execute(header_sql)
-        cols = [d[0] for d in (cur.description or [])]
-        rows = cur.fetchall() or []
-        while True:
-            try:
-                for _ in cur.fetchall():
-                    pass
-            except Exception:
-                pass
-            if not cur.nextset():
-                break
+        try:
+            cols, rows = _read_blob_headers(cur, url_clauses)
+        except pyodbc.Error as exc:
+            if synthetic_probe:
+                from ..backup.blob_sql_probe import headeronly_error_means_blob_readable
+
+                if headeronly_error_means_blob_readable(str(exc)):
+                    log("SQL read the synthetic probe (expected non-backup media error 3241).")
+                    return {"status": "probe_read"}
+            raise
+        if synthetic_probe:
+            result["error"] = "Unexpected response to synthetic probe; SQL read not verified."
+            return result
         elapsed = time.perf_counter() - t0
 
         if rows and cols:
@@ -1580,8 +1597,6 @@ def run_test_blob_headeronly_via_sql_odbc(
         else:
             log(f"HEADERONLY completed in {elapsed:.1f}s (no rows returned — unusual for a valid .bak).")
 
-        cur.close()
-        conn.close()
         result["status"] = "success"
         result["header_rows"] = len(rows)
         return result
@@ -1608,6 +1623,13 @@ def run_test_blob_headeronly_via_sql_odbc(
         if diagnostic:
             log(diagnostic.strip())
         return result
+    finally:
+        for resource in (cur, conn):
+            if resource is not None:
+                try:
+                    resource.close()
+                except Exception:
+                    pass
 
 
 _ABORT_BLOB_RESTORE_ON_STOP_SQL = """
@@ -1898,6 +1920,59 @@ def run_restore_from_blob(
         if (pre_state or "").upper() == "ONLINE":
             database_was_online_before_restore = True
 
+        if pre_state is not None and not drop_existing_confirmed:
+            result["error"] = (
+                f"Target database [{database}] already exists (state: {pre_state}). "
+                "Confirm drop-and-restore in Prerequisites before starting migration."
+            )
+            log(result["error"])
+            try:
+                cur.close()
+                conn.close()
+            except Exception:
+                pass
+            return result
+
+        # Use the actual restore connection and all selected URLs before any DROP.
+        url_clauses = ", ".join(f"URL = N'{_esc_sql(u)}'" for u in restore_urls)
+        log("Restore preflight: destination SQL → Blob (checking backup headers before replacement).")
+        try:
+            stripe = _STRIPE_RE.search(blob_path)
+            if stripe and len(restore_urls) != int(stripe.group(2)):
+                raise ValueError(f"Expected {stripe.group(2)} backup stripes, found {len(restore_urls)}.")
+            _ensure_sql_blob_credential(
+                cur,
+                credential_name=credential_name,
+                blob_auth_mode=blob_auth_mode,
+                sas_token=sas_token,
+                log=log,
+                mi_credential_sql=_mi_credential_sql,
+                esc_sql=_esc_sql,
+            )
+            conn.timeout = 90
+            # pyodbc applies the query timeout when a new cursor is created.
+            with closing(conn.cursor()) as header_cur:
+                cols, headers = _read_blob_headers(header_cur, url_clauses)
+            conn.timeout = 0
+            if not headers:
+                raise ValueError("RESTORE HEADERONLY returned no backup headers.")
+            # RESTORE DATABASE without FILE uses the first backup set.
+            first = dict(zip(cols, headers[0]))
+            if first.get("BackupType") != 1 or first.get("IsDamaged"):
+                raise ValueError("The first backup set is not a usable full database backup.")
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("Restore cancelled before replacement.")
+        except Exception as exc:
+            _watcher_stop = True
+            if cancel_event is not None and cancel_event.is_set():
+                result["status"] = "cancelled"
+            result["error"] = redact_sensitive_text(
+                f"Restore preflight failed (destination SQL → Blob); no database dropped: {exc}"
+            )
+            log(result["error"])
+            conn.close()
+            return result
+
         if drop_existing_confirmed:
             drop_ok, drop_err = _drop_database_if_exists_for_confirmed_replace(
                 cur,
@@ -1916,32 +1991,9 @@ def run_restore_from_blob(
             post_drop = _fetch_database_state_desc(cur, database)
             if post_drop is None:
                 database_was_online_before_restore = False
-        elif pre_state is not None:
-            result["error"] = (
-                f"Target database [{database}] already exists (state: {pre_state}). "
-                "Confirm drop-and-restore in Prerequisites before starting migration."
-            )
-            log(result["error"])
-            try:
-                cur.close()
-                conn.close()
-            except Exception:
-                pass
-            return result
 
         _warn_if_restore_in_progress(cur, log, database)
-        _ensure_sql_blob_credential(
-            cur,
-            credential_name=credential_name,
-            blob_auth_mode=blob_auth_mode,
-            sas_token=sas_token,
-            log=log,
-            mi_credential_sql=_mi_credential_sql,
-            esc_sql=_esc_sql,
-        )
         log("Running RESTORE DATABASE … FROM URL …")
-
-        url_clauses = ", ".join(f"URL = N'{_esc_sql(u)}'" for u in restore_urls)
         if target_managed_instance:
             restore_sql = f"RESTORE DATABASE {_q(database)} FROM {url_clauses}"
         elif drop_existing_confirmed:

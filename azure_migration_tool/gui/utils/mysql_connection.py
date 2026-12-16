@@ -12,7 +12,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +44,7 @@ def resolve_mysql_entra_login_name(
     sql_admin_user: str = "",
     sql_admin_password: str = "",
     port: int = 3306,
+    auth: str = "",
 ) -> str:
     """Resolve Entra MySQL login; uses Azure / mysql.user discovery when ``host`` is Azure MySQL."""
     if (host or "").strip() and _is_azure_mysql_host(host):
@@ -59,6 +60,7 @@ def resolve_mysql_entra_login_name(
             sql_admin_user=sql_admin_user,
             sql_admin_password=sql_admin_password,
             port=port,
+            auth=auth,
         )
     u = (user or "").strip()
     if "@" in u:
@@ -104,6 +106,7 @@ def materialize_mysql_gui_credentials(
     port: int = 3306,
     sql_admin_user: str = "",
     sql_admin_password: str = "",
+    entra_login: str = "",
 ) -> tuple[str, str, bool, str]:
     """
     Same Entra resolution as mydumper migration (UPN + token password + SSL).
@@ -114,18 +117,14 @@ def materialize_mysql_gui_credentials(
     ssl = bool(use_ssl) or _is_azure_mysql_host(host)
     if auth_l not in MYSQL_ENTRA_AUTHS:
         return ((user or "").strip(), password or "", ssl, auth_l)
-    sql_user = (sql_admin_user or "").strip()
-    sql_pw = sql_admin_password or ""
-    if not sql_user and (user or "").strip().lower() == "mysqladmin" and password:
-        sql_user = (user or "").strip()
-        sql_pw = password or ""
     raw_user = (user or "").strip()
-    login_name = resolve_mysql_entra_login_name(
+    login_name = entra_login.strip() or resolve_mysql_entra_login_name(
         raw_user,
         host,
-        sql_admin_user=sql_user,
-        sql_admin_password=sql_pw,
+        sql_admin_user=sql_admin_user,
+        sql_admin_password=sql_admin_password,
         port=int(port),
+        auth=auth_l,
     )
     try:
         from azure_token_cache import get_mysql_aad_access_token
@@ -134,7 +133,7 @@ def materialize_mysql_gui_credentials(
 
     # Token is always for the signed-in person (UPN); MySQL USER may be an Entra group name.
     token_upn = raw_user if "@" in raw_user else ""
-    if not token_upn:
+    if not token_upn and auth_l != "entra_mfa":
         try:
             try:
                 from src.utils.azcopy_utils import get_azure_cli_account
@@ -146,7 +145,7 @@ def materialize_mysql_gui_credentials(
             token_upn = ""
     if not token_upn and "@" in login_name:
         token_upn = login_name
-    token = get_mysql_aad_access_token(auth_l, token_upn or login_name, log=log)
+    token = get_mysql_aad_access_token(auth_l, token_upn, log=log)
     return login_name, token, True, "sql"
 
 
@@ -357,17 +356,21 @@ def connect_to_mysql_mariadb(
     timeout: int = 30,
     use_ssl: bool = False,
     logger_obj=None,
+    entra_login: str = "",
+    on_login: Optional[Callable[[str], None]] = None,
 ) -> Any:
     """
     Open a MySQL or MariaDB connection.
     auth: sql, windows, entra_mfa, azure_cli, or device_code (Entra for Azure MySQL).
     """
     log = logger_obj or logger
-    errors: List[str] = []
     auth_l = (auth or "sql").strip().lower()
     entra = auth_l in MYSQL_ENTRA_AUTHS
     _log_fn = log.info if hasattr(log, "info") else (log if callable(log) else None)
-    user, password, use_ssl, connector_auth = materialize_mysql_gui_credentials(
+    identity = (user or "").strip()
+    # A directly provisioned user needs no ARM permissions or group name.
+    direct = entra and "@" in identity and not entra_login.strip()
+    login, password, use_ssl, connector_auth = materialize_mysql_gui_credentials(
         host,
         user=user,
         password=password,
@@ -375,8 +378,52 @@ def connect_to_mysql_mariadb(
         use_ssl=use_ssl,
         log=_log_fn,
         port=port,
+        entra_login=identity if direct else entra_login,
     )
 
+    def open_login(name: str):
+        return _connect_mysql_drivers(
+            host, port, database, name, password, connector_auth, timeout, use_ssl, entra,
+        )
+
+    try:
+        conn = open_login(login)
+    except Exception as exc:
+        if not entra or not _login_denied(exc):
+            raise
+        mapped = login
+        if direct and _is_azure_mysql_host(host):
+            mapped = resolve_mysql_entra_login_name(identity, host, port=port, auth=auth_l)
+        if mapped == login:
+            raise _entra_login_error(login, exc) from exc
+        login = mapped
+        try:
+            conn = open_login(login)
+        except Exception as mapped_error:
+            if not _login_denied(mapped_error):
+                raise
+            raise _entra_login_error(login, mapped_error) from mapped_error
+    if entra and on_login:
+        on_login(login)
+    return conn
+
+
+def _entra_login_error(login: str, error: Exception) -> RuntimeError:
+    return RuntimeError(
+        f"MySQL sign-in failed for '{login}': {error}\n\n"
+        "Check that your work account has access to this server. For group access, "
+        "check Azure portal → MySQL server → Security → Authentication, or ask your "
+        "DBA for the exact MySQL group or alias. Keep your work email for sign-in."
+    )
+
+
+def _login_denied(exc: Exception) -> bool:
+    code = getattr(exc, "errno", None) or (exc.args[0] if exc.args else None)
+    return code == 1045 or (not isinstance(code, int) and "access denied for user" in str(exc).lower())
+
+
+def _connect_mysql_drivers(host, port, database, user, password, connector_auth, timeout, use_ssl, entra):
+    errors: List[str] = []
     if not _has_mariadb_connector() and not _has_pymysql():
         try:
             _ensure_mysql_packages()
@@ -406,19 +453,17 @@ def connect_to_mysql_mariadb(
                     timeout=timeout,
                     use_ssl=use_ssl,
                 )
-                if log:
-                    log.info(
-                        "Connected to MySQL/MariaDB via mariadb connector (%s:%s)", host, port
-                    )
                 return conn
             except Exception as e:
+                if entra and _login_denied(e):
+                    raise
                 errors.append(f"mariadb: {e}")
             continue
 
         if not _has_pymysql():
             errors.append("pymysql package not installed")
             continue
-        if auth_l == "windows":
+        if connector_auth == "windows":
             raise RuntimeError(
                 "Windows (GSSAPI/Kerberos) auth for MySQL/MariaDB requires the 'mariadb' connector. "
                 "Install with: pip install mariadb"
@@ -434,22 +479,14 @@ def connect_to_mysql_mariadb(
                 use_ssl=use_ssl,
                 auth=connector_auth,
             )
-            if log:
-                log.info("Connected to MySQL/MariaDB via pymysql (%s:%s)", host, port)
             return conn
         except Exception as e:
+            if entra and _login_denied(e):
+                raise
             errors.append(f"pymysql: {e}")
 
     detail = "\n".join(errors)
-    extra = ""
-    if entra and "access denied" in detail.lower():
-        extra = (
-            "\n\nFor Microsoft Entra (MFA), enter your work email (UPN), then use "
-            "'Sign in to Azure' or run 'az login' on this machine. The tool resolves the "
-            "correct MySQL login (including Entra group admins) from Azure — you do not "
-            "need to type the Entra group name manually."
-        )
-    raise RuntimeError("Failed to connect to MySQL/MariaDB.\n" + detail + extra)
+    raise RuntimeError("Failed to connect to MySQL/MariaDB.\n" + detail)
 
 
 def list_mysql_databases(
@@ -460,6 +497,9 @@ def list_mysql_databases(
     auth: str = "sql",
     timeout: int = 15,
     use_ssl: bool = False,
+    entra_login: str = "",
+    on_login: Optional[Callable[[str], None]] = None,
+    log: Optional[Callable[[str], None]] = None,
 ) -> List[str]:
     """List user databases (excludes system schemas)."""
     conn = connect_to_mysql_mariadb(
@@ -471,6 +511,9 @@ def list_mysql_databases(
         auth=auth,
         timeout=timeout,
         use_ssl=use_ssl,
+        entra_login=entra_login,
+        on_login=on_login,
+        logger_obj=log,
     )
     try:
         cur = conn.cursor()

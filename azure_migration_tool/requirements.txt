@@ -2,7 +2,7 @@
 pyodbc>=4.0.0
 
 # Data and Excel export
-pandas>=1.5.0
+pandas>=1.6.0
 openpyxl>=3.0.0
 
 # Entra/MFA and Azure (Schema/Data Migration tabs)
@@ -23,7 +23,7 @@ azure-mgmt-storage>=21.0.0
 
 # DB2 support (Compare DB2 tabs – JDBC)
 jaydebeapi>=1.2.3
-jpype1>=1.5.0
+jpype1>=1.6.0
 
 # DB2 database listing / inventory over SSH (Database users tab)
 paramiko>=3.0

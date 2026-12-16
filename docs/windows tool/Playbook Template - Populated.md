@@ -4,7 +4,7 @@
 
 | Audience | Migration Engineers, Cloud DBAs, Solution Architects, Delivery Leads |
 | :---- | :---- |
-| Version | 1.5.0 |
+| Version | 1.6.0 |
 | Last Updated | 2026-08-11 |
 
 ---

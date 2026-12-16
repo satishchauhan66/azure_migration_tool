@@ -7,6 +7,7 @@ Reusable connection widget for server and database selection.
 import tkinter as tk
 from tkinter import ttk, messagebox
 import threading
+from queue import SimpleQueue
 from typing import Optional, Callable
 import sys
 from pathlib import Path
@@ -107,6 +108,7 @@ class ConnectionWidget:
         port_var: Optional[tk.StringVar] = None,
         schema_var: Optional[tk.StringVar] = None,
         server_only: bool = False,
+        mysql_migration: bool = False,
     ):
         """
         Initialize connection widget.
@@ -127,6 +129,13 @@ class ConnectionWidget:
         """
         self.parent = parent
         self._server_only = server_only
+        self._mysql_migration = mysql_migration
+        self.mysql_login_var = tk.StringVar(master=parent)
+        self._mysql_revision = 0
+        self._mysql_loaded = False
+        self._mysql_loading = False
+        self._mysql_poll = None
+        self._mysql_identity = user_var.get().strip()
         self.server_var = server_var
         self.db_var = db_var
         self.auth_var = auth_var
@@ -162,7 +171,7 @@ class ConnectionWidget:
         self._db_type_label = tk.Label(self.frame, text="Database Type:")
         self._db_type_label.grid(row=row_start, column=0, sticky=tk.W, pady=5)
         self.db_type_combo = ttk.Combobox(self.frame, textvariable=self._db_type_display_var,
-                                         values=list(DB_TYPE_DISPLAY.values()),
+                                         values=["MySQL", "MariaDB"] if mysql_migration else list(DB_TYPE_DISPLAY.values()),
                                          state="readonly", width=37)
         self.db_type_combo.grid(row=row_start, column=1, pady=5, padx=5, sticky=tk.EW)
         self.db_type_combo.bind("<<ComboboxSelected>>", self._on_db_type_combo_selected)
@@ -221,7 +230,7 @@ class ConnectionWidget:
         )
         self.db_combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
         enable_combobox_typeahead(self.db_combo, get_full_values=lambda: self._db_full_values)
-        self.db_combo.bind("<<ComboboxSelected>>", self._on_database_selected)
+        self.db_combo.bind("<<ComboboxSelected>>", self._on_database_selected, add="+")
         # Only bind to dropdown open, not to click/focus - let user type freely
         # Remove aggressive validation on click/focus
         
@@ -278,8 +287,7 @@ class ConnectionWidget:
         self._mysql_az_signin_btn.grid(row=0, column=1, padx=(6, 0), sticky=tk.E)
         add_tooltip(
             self._mysql_az_signin_btn,
-            "Sign in with Azure CLI and discover the MySQL Entra admin for this server "
-            "(you can enter your work email — group names are resolved automatically).",
+            "Sign in with the selected method and list databases available to your account.",
         )
         self._mysql_az_signin_btn.grid_remove()
         self._auth_row_start = row_start
@@ -306,16 +314,25 @@ class ConnectionWidget:
         self.password_entry.grid(row=row_start+7, column=1, pady=5, padx=5, sticky=tk.EW)
         
         # Hint when Windows auth: "Using your Windows account" (shown instead of User/Password)
-        self.windows_auth_hint = tk.Label(self.frame, text="Using your Windows account", fg="gray")
+        self.windows_auth_hint = tk.Label(
+            self.frame, text="Using your Windows account", fg="gray", justify=tk.LEFT,
+            wraplength=355 if mysql_migration else 480,
+        )
         self.windows_auth_hint.grid(row=row_start+6, column=0, columnspan=2, sticky=tk.W, pady=5, padx=5)
         self.windows_auth_hint.grid_remove()
+        if mysql_migration:
+            self._login_label = ttk.Label(self.frame, text="Group or alias:")
+            self._login_entry = ttk.Entry(self.frame, textvariable=self.mysql_login_var)
+            self._login_label.grid(row=row_start+7, column=0, sticky=tk.W, pady=5)
+            self._login_entry.grid(row=row_start+7, column=1, sticky=tk.EW, padx=5, pady=5)
+            add_tooltip(self._login_entry, "Optional. Leave blank to use your email and discover the server's Entra group.")
         
         self._update_auth_visibility()
         
         # Configure column weights
         self.frame.columnconfigure(1, weight=1)
         # Last row index used on ``self.frame`` (for siblings that grid below this widget).
-        self.grid_last_row = row_start + 7
+        self.grid_last_row = row_start + (8 if mysql_migration else 7)
 
         # Load saved servers + recent hosts / users
         self._refresh_server_list()
@@ -323,6 +340,38 @@ class ConnectionWidget:
 
         if self._server_only:
             self._apply_server_only_layout()
+
+        # A list is only valid for the connection that requested it, not for a DB name.
+        traces = []
+        for var in (self.server_var, self.port_var, self.auth_var, self.user_var,
+                    self.password_var, self.db_type_var, self.mysql_login_var):
+            traces.append((var, var.trace_add("write", self._invalidate_mysql_databases)))
+
+        def remove_traces(event):
+            if event.widget is self.frame:
+                if self._mysql_poll:
+                    self.frame.after_cancel(self._mysql_poll)
+                for var, key in traces:
+                    var.trace_remove("write", key)
+
+        self.frame.bind("<Destroy>", remove_traces, add="+")
+
+    def _invalidate_mysql_databases(self, name, *_):
+        if not is_mysql_db_type(self.db_type_var.get()) and not (self._mysql_loaded or self._mysql_loading):
+            return
+        self._mysql_revision += 1
+        self._mysql_loaded = False
+        self._db_full_values = ()
+        self.db_combo.configure(values=())
+        if name == str(self.user_var):
+            identity = self.user_var.get().strip()
+            if self._mysql_identity and self._mysql_identity != identity and self.mysql_login_var.get():
+                self.mysql_login_var.set("")
+            self._mysql_identity = identity
+        if name == str(self.server_var):
+            if self.mysql_login_var.get():
+                self.mysql_login_var.set("")
+            self._update_mysql_az_signin_button()
     
     def _apply_server_only_layout(self) -> None:
         """Hide database-type/database/schema rows — server + auth only."""
@@ -422,7 +471,7 @@ class ConnectionWidget:
             self.schema_label.config(text="Schema (e.g. user ID):")
             self.schema_label.grid()
             self.schema_combo.master.grid()
-        elif is_mysql_db_type(db_type):
+        elif is_mysql_db_type(db_type) and not self._mysql_migration:
             self.schema_label.config(text="Schema filter (optional):")
             self.schema_label.grid()
             self.schema_combo.master.grid()
@@ -590,9 +639,9 @@ class ConnectionWidget:
 
                 self.frame.after(0, update_ui)
             except Exception as e:
-                def show_error():
+                def show_error(error=str(e)):
                     self.schema_var.set(current_schema if current_schema else "")
-                    messagebox.showerror("Error", f"Failed to load schemas: {e}")
+                    messagebox.showerror("Error", f"Failed to load schemas: {error}", parent=self.frame.winfo_toplevel())
 
                 self.frame.after(0, show_error)
 
@@ -616,139 +665,16 @@ class ConnectionWidget:
         if is_mysql_db_type(self.db_type_var.get()):
             auth = (self.auth_var.get() or "").strip()
             host = (self.server_var.get() or "").strip()
-            if auth in MYSQL_ENTRA_AUTHS and _azure_mysql_host(host):
+            if auth in MYSQL_ENTRA_AUTHS and _azure_mysql_host(host) and not self._server_only:
                 show = True
         if show:
-            try:
-                from gui.utils.azure_arm_auth import azure_auth_primary_button_label
-            except ImportError:
-                from azure_migration_tool.gui.utils.azure_arm_auth import (
-                    azure_auth_primary_button_label,
-                )
-            self._mysql_az_signin_btn.config(text=azure_auth_primary_button_label())
+            self._mysql_az_signin_btn.config(text="Sign in & list")
             self._mysql_az_signin_btn.grid()
         else:
             self._mysql_az_signin_btn.grid_remove()
 
     def _mysql_az_signin_and_discover(self) -> None:
-        if not is_mysql_db_type(self.db_type_var.get()):
-            return
-        auth = (self.auth_var.get() or "").strip()
-        if auth not in MYSQL_ENTRA_AUTHS:
-            return
-        host = (self.server_var.get() or "").strip().split(",")[0]
-        if not _azure_mysql_host(host):
-            messagebox.showwarning(
-                "Azure MySQL",
-                "Enter an Azure Database for MySQL host (*.mysql.database.azure.com) first.",
-            )
-            return
-
-        self._mysql_az_signin_btn.config(state="disabled")
-
-        def work() -> None:
-            try:
-                try:
-                    from gui.utils.azure_arm_auth import azure_cli_logged_in, sign_in_azure
-                except ImportError:
-                    from azure_migration_tool.gui.utils.azure_arm_auth import (
-                        azure_cli_logged_in,
-                        sign_in_azure,
-                    )
-                if not azure_cli_logged_in():
-                    if not sign_in_azure(force=True):
-                        raise RuntimeError(
-                            "Azure sign-in did not complete. Finish az login in the browser and try again."
-                        )
-                try:
-                    from gui.utils.azure_mysql_entra_discovery import pick_mysql_entra_login_name
-                except ImportError:
-                    from azure_migration_tool.gui.utils.azure_mysql_entra_discovery import (
-                        pick_mysql_entra_login_name,
-                    )
-                port = int((self.port_var.get() or "3306").strip() or "3306")
-                login = pick_mysql_entra_login_name(
-                    (self.user_var.get() or "").strip(),
-                    host,
-                    port=port,
-                    sql_admin_password=(self.password_var.get() or "").strip(),
-                )
-
-                def ui_ok() -> None:
-                    self.user_var.set(login)
-                    self._update_mysql_az_signin_button()
-                    typed = (self.user_var.get() or "").strip()
-                    if typed and "@" in typed and login != typed:
-                        msg = (
-                            f"Signed in.\n\nYou can keep using your email:\n{typed}\n\n"
-                            f"The server MySQL Entra login is:\n{login}\n\n"
-                            "Connect with MFA or Azure CLI — the app uses both automatically."
-                        )
-                    else:
-                        msg = (
-                            f"Signed in.\n\nEntra login for this server:\n{login}\n\n"
-                            "Use Azure CLI (az login) authentication or MFA."
-                        )
-                    messagebox.showinfo("Azure MySQL Entra", msg)
-
-                self.frame.after(0, ui_ok)
-            except Exception as exc:
-                err = str(exc)
-                self.frame.after(
-                    0,
-                    lambda e=err: messagebox.showerror("Azure sign-in", e),
-                )
-            finally:
-                self.frame.after(
-                    0,
-                    lambda: self._mysql_az_signin_btn.config(state="normal"),
-                )
-
-        threading.Thread(target=work, daemon=True).start()
-
-    def _maybe_auto_discover_mysql_entra_login(self) -> None:
-        """If az is already signed in, fill Entra login from Azure when field is empty."""
-        if not is_mysql_db_type(self.db_type_var.get()):
-            return
-        auth = (self.auth_var.get() or "").strip()
-        if auth not in MYSQL_ENTRA_AUTHS:
-            return
-        host = (self.server_var.get() or "").strip().split(",")[0]
-        if not _azure_mysql_host(host):
-            return
-        cur = (self.user_var.get() or "").strip()
-        if cur and "@" in cur:
-            return
-        try:
-            from gui.utils.mysql_connection import _looks_like_windows_sam_name
-        except ImportError:
-            from azure_migration_tool.gui.utils.mysql_connection import _looks_like_windows_sam_name
-        if cur and not _looks_like_windows_sam_name(cur):
-            return
-        try:
-            from gui.utils.azure_arm_auth import azure_cli_logged_in
-        except ImportError:
-            from azure_migration_tool.gui.utils.azure_arm_auth import azure_cli_logged_in
-        if not azure_cli_logged_in():
-            return
-        try:
-            try:
-                from gui.utils.azure_mysql_entra_discovery import pick_mysql_entra_login_name
-            except ImportError:
-                from azure_migration_tool.gui.utils.azure_mysql_entra_discovery import (
-                    pick_mysql_entra_login_name,
-                )
-            port = int((self.port_var.get() or "3306").strip() or "3306")
-            login = pick_mysql_entra_login_name(
-                cur,
-                host,
-                port=port,
-                sql_admin_password=(self.password_var.get() or "").strip(),
-            )
-            if login:
-                self.user_var.set(login)
-        except Exception:
-            pass
+        self._refresh_databases()
     
     def _update_auth_visibility(self):
         """Show/hide auth and user/password fields based on database type and auth."""
@@ -758,6 +684,9 @@ class ConnectionWidget:
         
         db_type = self.db_type_var.get()
         auth = (self.auth_var.get() or "").strip()
+        if self._mysql_migration:
+            self._login_label.grid_remove()
+            self._login_entry.grid_remove()
         if db_type == "db2":
             self.auth_label.grid_remove()
             self.auth_combo.grid_remove()
@@ -795,34 +724,22 @@ class ConnectionWidget:
                     "Uses Windows/Kerberos when the server supports GSSAPI authentication",
                     below_user=True,
                 )
-            elif auth == "azure_cli":
+            elif auth in MYSQL_ENTRA_AUTHS:
                 self.user_label.config(text="Work email (UPN):")
                 self.user_label.grid()
                 self.user_combo.grid()
                 self.password_label.grid_remove()
                 self.password_entry.grid_remove()
-                self._show_auth_hint(
-                    (
-                        "Enter your work email, then click Sign in to Azure. The app discovers "
-                        "the MySQL Entra login (including group admins) from Azure."
-                    ),
-                    below_user=True,
-                )
-                self._prefill_mysql_entra_user()
-            elif auth in ("entra_mfa", "device_code"):
-                self.user_label.config(text="Work email (UPN):")
-                self.user_label.grid()
-                self.user_combo.grid()
-                self.password_label.grid_remove()
-                self.password_entry.grid_remove()
-                self._show_auth_hint(
-                    (
-                        "Your work email — not the Entra group name. Click Sign in to Azure "
-                        "(or run az login) so the tool can map your email to the server's Entra admin."
-                    ),
-                    below_user=True,
-                )
-                self._prefill_mysql_entra_user()
+                hint = "Enter your work email and click Refresh to sign in."
+                if auth == "azure_cli":
+                    hint = "Refresh uses your signed-in Azure CLI account."
+                if self._mysql_migration:
+                    self._login_label.grid()
+                    self._login_entry.grid()
+                    hint += " Leave group blank for automatic lookup."
+                self._show_auth_hint(hint, below_user=True)
+                if self._mysql_migration:
+                    self.windows_auth_hint.grid_configure(row=self._auth_row_start + 8)
             else:
                 self.user_label.config(text="User:")
                 self._hide_auth_hint()
@@ -869,68 +786,25 @@ class ConnectionWidget:
                 self.password_entry.grid()
             self._update_mysql_az_signin_button()
     
-    def _prefill_mysql_entra_user(self) -> None:
-        """Fill Email (UPN) from az login when empty or a Windows short name."""
-        if not is_mysql_db_type(self.db_type_var.get()):
-            return
-        auth = (self.auth_var.get() or "").strip()
-        if auth not in MYSQL_ENTRA_AUTHS:
-            return
-        cur = (self.user_var.get() or "").strip()
-        if "@" in cur:
-            return
-        try:
-            try:
-                from gui.utils.mysql_connection import (
-                    _looks_like_windows_sam_name,
-                    resolve_mysql_entra_upn,
-                )
-            except ImportError:
-                from azure_migration_tool.gui.utils.mysql_connection import (
-                    _looks_like_windows_sam_name,
-                    resolve_mysql_entra_upn,
-                )
-            if cur and not _looks_like_windows_sam_name(cur):
-                return
-            upn = resolve_mysql_entra_upn(cur)
-            self.user_var.set(upn)
-        except ValueError:
-            if cur:
-                self.user_var.set("")
-
     def _resolve_mysql_entra_user_for_connect(self) -> Optional[str]:
-        """Resolve Email (UPN) on the UI thread; None if missing/invalid."""
-        if not is_mysql_db_type(self.db_type_var.get()):
-            return (self.user_var.get() or "").strip()
+        """Validate input only. Network discovery belongs to the connection worker."""
         auth = (self.auth_var.get() or "").strip()
-        if auth not in MYSQL_ENTRA_AUTHS:
-            return (self.user_var.get() or "").strip()
-        self._prefill_mysql_entra_user()
         user = (self.user_var.get() or "").strip()
-        try:
-            try:
-                from gui.utils.mysql_connection import resolve_mysql_entra_upn
-            except ImportError:
-                from azure_migration_tool.gui.utils.mysql_connection import resolve_mysql_entra_upn
-            host = (self.server_var.get() or "").strip()
-            login = resolve_mysql_entra_upn(
-                user,
-                host,
-                port=int((self.port_var.get() or "3306").strip() or "3306"),
-                sql_admin_password=(self.password_var.get() or "").strip(),
+        if auth in ("entra_mfa", "device_code") and (not user or (self._mysql_migration and "@" not in user)):
+            messagebox.showwarning(
+                "Microsoft Entra", "Enter your work email (UPN) to sign in.",
+                parent=self.frame.winfo_toplevel(),
             )
-            # Keep work email in the UI; MySQL may use an Entra group login behind the scenes.
-            if login != user and "@" not in user:
-                self.user_var.set(login)
-            return user if "@" in user else login
-        except ValueError as exc:
-            messagebox.showwarning("Warning", str(exc))
             return None
+        return user
 
     def _refresh_server_list(self):
         """Refresh server dropdown: saved profiles + app-wide recent hostnames."""
-        saved_servers = get_server_display_names()
-        current_value = (self.server_var.get() or "").strip()
+        if self._mysql_migration:
+            saved_servers = [row.get("display_name") or row.get("server") for row in load_saved_servers()
+                             if isinstance(row, dict) and is_mysql_db_type(row.get("db_type", ""))]
+        else:
+            saved_servers = get_server_display_names()
         hist: list = []
         if input_history_mod:
             try:
@@ -950,8 +824,6 @@ class ConnectionWidget:
             merged.append(t)
         self._server_full_values = tuple(merged) if merged else ()
         self.server_combo["values"] = self._server_full_values
-        if current_value and current_value in merged:
-            self.server_var.set(current_value)
 
     def _on_user_combo_postcommand(self):
         if input_history_mod:
@@ -977,21 +849,32 @@ class ConnectionWidget:
         except Exception:
             pass
     
-    def _apply_saved_server_config(self, config: dict) -> None:
+    def _apply_saved_server_config(self, config: dict, *, record_history=True) -> None:
         """Fill all connection fields from a saved_servers.json entry."""
         server = (config.get("server") or "").strip()
         auth = (config.get("auth") or "entra_mfa").strip()
         user = (config.get("user") or "").strip()
         if auth in MYSQL_ENTRA_AUTHS and config.get("entra_user"):
             user = str(config.get("entra_user")).strip()
-        password = (config.get("password") or "").strip()
+        password = config.get("password") or ""
         db_type = (config.get("db_type") or "sqlserver").strip()
-        port = (config.get("port") or "").strip()
+        port = str(config.get("port") or "").strip()
+        group = (config.get("entra_login") or "").strip()
+        if self._mysql_migration:
+            if not is_mysql_db_type(db_type):
+                return
+            server, _, embedded_port = server.partition(",")
+            port = (port or embedded_port).split(",")[0].strip()
+            if auth in MYSQL_ENTRA_AUTHS:
+                password = ""
+                if user and "@" not in user:
+                    # Older saved profiles may store a group in place of the UPN.
+                    group, user = group or user, ""
         database = (config.get("database") or "").strip()
         schema = (config.get("schema") or "").strip()
 
         if not server:
-            messagebox.showerror("Error", "Saved server configuration has empty server name!")
+            messagebox.showerror("Error", "Saved server configuration has empty server name!", parent=self.frame.winfo_toplevel())
             return
 
         self.db_type_var.set(db_type)
@@ -1013,10 +896,12 @@ class ConnectionWidget:
                 self.schema_combo["values"] = [schema]
         elif is_mysql_db_type(db_type):
             self.port_var.set(port if port else "3306")
+            if self._mysql_migration and auth in MYSQL_ENTRA_AUTHS:
+                self.mysql_login_var.set(group)
             self.db_var.set(database)
             self.schema_var.set(schema)
-            if database:
-                self.db_combo["values"] = [database]
+            self._db_full_values = (database,) if database else ()
+            self.db_combo["values"] = self._db_full_values
             if schema:
                 self.schema_combo["values"] = [schema]
         else:
@@ -1034,7 +919,8 @@ class ConnectionWidget:
                 self.db_combo["values"] = [database] if database else []
 
         self._update_auth_visibility()
-        self._record_input_history_success()
+        if record_history:
+            self._record_input_history_success()
 
     def _on_server_selected(self, event=None):
         """Handle server selection from dropdown."""
@@ -1048,6 +934,9 @@ class ConnectionWidget:
 
     def _on_database_selected(self, event=None):
         """When picking a DB name, load matching saved profile (server + database)."""
+        if is_mysql_db_type(self.db_type_var.get()):
+            # A saved host-only profile would clear the just-selected database.
+            return
         database = (self.db_var.get() or "").strip()
         server = (self.server_var.get() or "").strip()
         if not database or not server or database == "Loading databases...":
@@ -1059,7 +948,7 @@ class ConnectionWidget:
     def _on_server_focus_out(self, event=None):
         """Normalize server text when the user leaves the field (trim, strip tcp:/port)."""
         selection = (self.server_var.get() or "").strip()
-        if selection:
+        if selection and not is_mysql_db_type(self.db_type_var.get()):
             cfg = resolve_server_config(selection)
             if cfg and (cfg.get("server") or "").strip():
                 self._apply_saved_server_config(cfg)
@@ -1070,7 +959,6 @@ class ConnectionWidget:
                 self.server_var.set(raw)
             if is_mysql_db_type(self.db_type_var.get()):
                 self._update_mysql_az_signin_button()
-                self._maybe_auto_discover_mysql_entra_login()
             return
         raw = self.server_var.get() or ""
         cleaned = sanitize_sql_server_name(raw)
@@ -1081,6 +969,14 @@ class ConnectionWidget:
         """Called when dropdown arrow is clicked - load databases if needed."""
         db_type = self.db_type_var.get()
         server = (self.server_var.get() or "").strip()
+        if is_mysql_db_type(db_type):
+            # Tk selects by index into 'values'. Never re-sort or refresh an open list.
+            if server and not self._mysql_loaded and not self._mysql_loading:
+                auth = self.auth_var.get()
+                if (auth in ("windows", "azure_cli") or
+                        (self.user_var.get().strip() and (auth != "sql" or self.password_var.get()))):
+                    self._refresh_databases()
+            return
         if server and not is_db2_db_type(db_type):
             saved_dbs = list_saved_databases_for_server(server)
             if saved_dbs:
@@ -1091,14 +987,6 @@ class ConnectionWidget:
                 self._db_full_values = tuple(merged)
                 self.db_combo["values"] = list(merged)
         
-        if is_mysql_db_type(db_type):
-            if server:
-                try:
-                    self._refresh_databases()
-                except Exception:
-                    pass
-            return
-
         # For DB2, show helpful message - databases need to be entered manually
         if db_type == "db2":
             messagebox.showinfo(
@@ -1125,6 +1013,91 @@ class ConnectionWidget:
                 except:
                     pass  # Fail silently - user can use refresh button
     
+    def _refresh_mysql_databases(self, server, port, auth, user, password):
+        """Refresh without ever putting status text into either database field."""
+        if self._mysql_loading:
+            return
+        owner = self.frame.winfo_toplevel()
+        if not port.isdecimal() or len(port) > 5 or not 1 <= int(port) <= 65535:
+            messagebox.showerror("Invalid port", "Enter a port from 1 to 65535.", parent=owner)
+            return
+        if auth == "sql" and (not user or not password):
+            messagebox.showwarning("MySQL login", "Enter the MySQL user and password.", parent=owner)
+            return
+        if auth in MYSQL_ENTRA_AUTHS and self._resolve_mysql_entra_user_for_connect() is None:
+            return
+
+        self._mysql_loading = True
+        revision = self._mysql_revision
+        group = self.mysql_login_var.get().strip() if auth in MYSQL_ENTRA_AUTHS else ""
+        self._ref_db_btn.configure(text="Loading…", state="disabled")
+        self._mysql_az_signin_btn.configure(state="disabled")
+        results = SimpleQueue()
+
+        def load():
+            try:
+                from gui.utils.mysql_connection import list_mysql_databases
+                identity = user
+                if auth == "azure_cli":
+                    from gui.utils.azure_arm_auth import sign_in_azure
+                    from gui.utils.azure_mysql_entra_discovery import _azure_cli_upn
+                    identity = _azure_cli_upn()
+                    if not identity and sign_in_azure(force=False):
+                        identity = _azure_cli_upn()
+                    if not identity or (user and "@" in user and user.casefold() != identity.casefold()):
+                        raise ValueError("Sign in to Azure CLI with the specified email, or select MFA.")
+                verified = []
+                databases = list_mysql_databases(
+                    host=server, port=int(port), user=identity, password=password,
+                    auth=auth, timeout=30, use_ssl=_azure_mysql_host(server) or auth in MYSQL_ENTRA_AUTHS,
+                    entra_login=group, on_login=verified.append,
+                    log=lambda msg: results.put(("code", msg)) if auth == "device_code" else None,
+                )
+                results.put(("success", (databases, identity, verified)))
+            except Exception as exc:
+                results.put(("error", str(exc)))
+
+        def poll():
+            if results.empty():
+                self._mysql_poll = self.frame.after(60, poll)
+                return
+            kind, value = results.get()
+            if kind == "code":
+                if revision == self._mysql_revision:
+                    messagebox.showinfo("Microsoft sign-in", value, parent=owner)
+                self._mysql_poll = self.frame.after(60, poll)
+                return
+            self._mysql_poll = None
+            self._mysql_loading = False
+            self._ref_db_btn.configure(text="Refresh", state="normal")
+            self._mysql_az_signin_btn.configure(state="normal")
+            if revision != self._mysql_revision:
+                return
+            # A native Tk popdown owns a snapshot of the old rows. Close it before
+            # changing values, and reopen only if the user still has it open.
+            posted = self.db_combo.instate(["pressed"])
+            if posted:
+                self.db_combo.tk.call("ttk::combobox::Unpost", self.db_combo)
+            if kind == "error":
+                messagebox.showerror("Connection Error", f"Could not list databases on {server}:\n\n{value}", parent=owner)
+                return
+            databases, identity, verified = value
+            if identity != user:
+                self.user_var.set(identity)
+            if self._mysql_migration and verified and verified[0] != identity:
+                self.mysql_login_var.set(verified[0])
+            self._record_input_history_success()
+            self._db_full_values = tuple(databases)
+            self.db_combo.configure(values=self._db_full_values)
+            self._mysql_loaded = True
+            if not databases:
+                messagebox.showinfo("MySQL", "No user databases are visible to this account.", parent=owner)
+            elif posted:
+                self.db_combo.tk.call("ttk::combobox::Post", self.db_combo)
+
+        threading.Thread(target=load, daemon=True).start()
+        self._mysql_poll = self.frame.after(60, poll)
+
     def _refresh_databases(self):
         """Connect to server and populate database list."""
         # Get values and ensure they're not empty
@@ -1142,31 +1115,13 @@ class ConnectionWidget:
         default_port = str(default_port_for_db_type(db_type))
         port = (self.port_var.get() or default_port).strip()
         
-        print(f"DEBUG: Refreshing databases - Type: {db_type}, Server: '{server}', Auth: '{auth}', User: '{user}'")
-        
         if not server:
-            messagebox.showwarning("Warning", "Please enter a server/host name first.")
+            messagebox.showwarning("Warning", "Please enter a server/host name first.", parent=self.frame.winfo_toplevel())
             return
         
         if is_mysql_db_type(db_type):
-            try:
-                int(port)
-            except ValueError:
-                messagebox.showerror("Error", f"Invalid port number: '{port}'.")
-                return
-            if auth == "windows":
-                pass
-            elif auth in MYSQL_ENTRA_AUTHS:
-                user = self._resolve_mysql_entra_user_for_connect()
-                if user is None:
-                    return
-            else:
-                if not user:
-                    messagebox.showwarning("Warning", "User is required for MySQL/MariaDB SQL login.")
-                    return
-                if not password:
-                    messagebox.showwarning("Warning", "Password is required for MySQL/MariaDB SQL login.")
-                    return
+            self._refresh_mysql_databases(server, port, auth, user, self.password_var.get())
+            return
         elif db_type == "db2":
             try:
                 port_int = int(port)
@@ -1307,41 +1262,6 @@ class ConnectionWidget:
                         # Connection failed
                         full_error = f"DB2 connection failed:\n\n{error_msg}\n\nPlease check the database name, host, port, and credentials."
                         self.frame.after(0, lambda: self._show_database_error(full_error, current_db))
-                elif is_mysql_db_type(db_type):
-                    try:
-                        from gui.utils.mysql_connection import list_mysql_databases
-                    except ImportError:
-                        from azure_migration_tool.gui.utils.mysql_connection import (
-                            list_mysql_databases,
-                        )
-
-                    def _mysql_list() -> list:
-                        return list_mysql_databases(
-                            host=server,
-                            port=int(port),
-                            user=user,
-                            password=password,
-                            auth=auth,
-                            timeout=30,
-                            use_ssl=_azure_mysql_host(server)
-                            or auth in MYSQL_ENTRA_AUTHS,
-                        )
-
-                    if auth in MYSQL_ENTRA_AUTHS:
-                        try:
-                            from gui.utils.tk_main_thread import run_on_main_thread
-                        except ImportError:
-                            from azure_migration_tool.gui.utils.tk_main_thread import (
-                                run_on_main_thread,
-                            )
-                        databases = run_on_main_thread(
-                            self.frame.winfo_toplevel(),
-                            _mysql_list,
-                            timeout=210.0,
-                        )
-                    else:
-                        databases = _mysql_list()
-                    self.frame.after(0, lambda: self._update_database_list(databases, current_db))
                 else:
                     # SQL Server
                     print(f"DEBUG: Attempting to list databases from {server}...")
@@ -1464,6 +1384,7 @@ class ConnectionWidget:
     
     def _save_server(self):
         """Save current server configuration."""
+        root = self.frame.winfo_toplevel()
         server = self.server_var.get()
         auth = self.auth_var.get()
         user = self.user_var.get()
@@ -1474,7 +1395,7 @@ class ConnectionWidget:
         schema = self.schema_var.get()
         
         if not server:
-            messagebox.showwarning("Warning", "Please enter a server name.")
+            messagebox.showwarning("Warning", "Please enter a server name.", parent=root)
             return
         
         if db_type == "db2":
@@ -1490,22 +1411,22 @@ class ConnectionWidget:
                 if resolved is None:
                     return
                 user = resolved
+                password = ""
             server_host = (server or "").strip()
             if auth in MYSQL_ENTRA_AUTHS and _azure_mysql_host(server_host) and not user:
                 messagebox.showwarning(
                     "Warning",
-                    "Work email (UPN) is required. Use Sign in to Azure if you are not sure "
-                    "how the server Entra admin is configured.",
+                    "Enter your work email or click Sign in & list before saving.", parent=root,
                 )
                 return
             if auth in ("entra_mfa", "device_code") and not user:
-                messagebox.showwarning("Warning", "User is required for Microsoft Entra authentication.")
+                messagebox.showwarning("Warning", "User is required for Microsoft Entra authentication.", parent=root)
                 return
             if auth not in ("windows",) + tuple(MYSQL_ENTRA_AUTHS) and not user:
-                messagebox.showwarning("Warning", "User is required for MySQL/MariaDB SQL login.")
+                messagebox.showwarning("Warning", "User is required for MySQL/MariaDB SQL login.", parent=root)
                 return
             if auth not in ("windows",) + tuple(MYSQL_ENTRA_AUTHS) and not password:
-                messagebox.showwarning("Warning", "Password is required for MySQL/MariaDB SQL login.")
+                messagebox.showwarning("Warning", "Password is required for MySQL/MariaDB SQL login.", parent=root)
                 return
         else:
             # SQL Server validation
@@ -1526,7 +1447,6 @@ class ConnectionWidget:
         else:
             default_name = f"{server} ({auth})"
         
-        root = self.frame.winfo_toplevel()
         display_name = simpledialog.askstring(
             "Save Server",
             "Enter a name for this server configuration:",
@@ -1544,7 +1464,8 @@ class ConnectionWidget:
                 db_type=db_type,
                 port=port,
                 database=database,
-                schema=schema
+                schema=schema,
+                entra_login=self.mysql_login_var.get(),
             )
             
             if success:
@@ -1565,15 +1486,17 @@ class ConnectionWidget:
                         "Server configuration saved!\n\n"
                         f"Server: {server}\nPort: {port}\nDatabase: {database}\n"
                         f"Schema: {schema}\nUser: {user}",
+                        parent=root,
                     )
                 else:
                     messagebox.showinfo("Success", "Server configuration saved!")
                 self._refresh_server_list()
             else:
-                messagebox.showerror("Error", "Failed to save server configuration.")
+                messagebox.showerror("Error", "Failed to save server configuration.", parent=root)
     
     def _delete_server(self):
         """Delete selected server configuration."""
+        root = self.frame.winfo_toplevel()
         display_name = (self.server_combo.get() or "").strip()
         matching_config = get_server_config(display_name) if display_name else None
 
@@ -1582,7 +1505,7 @@ class ConnectionWidget:
             current_auth = self.auth_var.get()
             current_user = self.user_var.get()
             if not current_server:
-                messagebox.showwarning("Warning", "Please select a saved server from the list to delete.")
+                messagebox.showwarning("Warning", "Please select a saved server from the list to delete.", parent=root)
                 return
             saved_servers = load_saved_servers()
             db_type = self.db_type_var.get()
@@ -1604,7 +1527,7 @@ class ConnectionWidget:
                     display_name = srv.get("display_name") or display_name
                     break
             if not matching_config:
-                messagebox.showwarning("Warning", "Current fields do not match a saved configuration.")
+                messagebox.showwarning("Warning", "Current fields do not match a saved configuration.", parent=root)
                 return
         
         # Confirm deletion
@@ -1616,7 +1539,8 @@ class ConnectionWidget:
             f"Delete server configuration '{display_name}'?\n\n"
             f"Server: {matching_config['server']}\n"
             f"Auth: {matching_config.get('auth')}\n"
-            f"User: {matching_config.get('user')}"
+            f"User: {matching_config.get('user')}",
+            parent=root,
         )
         
         if confirm:
@@ -1630,7 +1554,7 @@ class ConnectionWidget:
                 )
             
             if success:
-                messagebox.showinfo("Success", "Server configuration deleted!")
+                messagebox.showinfo("Success", "Server configuration deleted!", parent=root)
                 # Clear fields
                 self.server_var.set("")
                 self.auth_var.set("entra_mfa")
@@ -1639,12 +1563,14 @@ class ConnectionWidget:
                 self.db_var.set("")
                 self._refresh_server_list()
             else:
-                messagebox.showerror("Error", "Failed to delete server configuration.")
+                messagebox.showerror("Error", "Failed to delete server configuration.", parent=root)
 
     def set_connection_fields_locked(self, locked: bool) -> None:
         """
         Lock or unlock connection inputs (used after Step 1 validation in Backup tab).
         """
+        if self._mysql_migration:
+            self._login_entry.configure(state="disabled" if locked else "normal")
         if locked:
             self.db_type_combo.configure(state="disabled")
             self.server_combo.configure(state="disabled")
@@ -1673,6 +1599,7 @@ class ConnectionWidget:
             self._del_server_btn.configure(state="normal")
             self._ref_db_btn.configure(state="normal")
             self._ref_schema_btn.configure(state="normal")
+            self._mysql_az_signin_btn.configure(state="normal")
             self._update_port_visibility()
             self._update_schema_visibility()
             self._update_auth_visibility()

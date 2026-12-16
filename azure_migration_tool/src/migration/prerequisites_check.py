@@ -12,6 +12,10 @@ from datetime import datetime
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, TypeVar
 
+from ..backup.blob_sql_probe import uploaded_sql_probe
+from ..orchestration.job_spreadsheet import prerequisite_target_mi
+from ..utils.redact_secrets import redact_sensitive_text
+
 T = TypeVar("T")
 
 ROW_PREREQ_TIMEOUT_SEC = 120
@@ -28,7 +32,7 @@ class PrerequisiteRowResult:
     src_ok: bool
     dest_ok: bool
     src_blob_ok: bool
-    dest_blob_ok: bool
+    dest_blob_ok: Optional[bool]
     src_backup_ok: bool = True
     src_detail: str = ""
     dest_detail: str = ""
@@ -40,23 +44,28 @@ class PrerequisiteRowResult:
     unc_detail: str = ""
     warnings: List[str] = field(default_factory=list)
     logs: List[str] = field(default_factory=list)
+    timeout_stage: str = ""
+
+    @property
+    def blocked_step(self) -> str:
+        if self.timeout_stage:
+            return self.timeout_stage.partition(":")[0].removeprefix("Step ")
+        if not self.src_ok or not self.src_backup_ok or self.unc_ok is False:
+            return "1/3 Backup"
+        if not self.src_blob_ok:
+            return "2/3 Upload"
+        if not self.dest_ok or not self.dest_blob_ok:
+            return "3/3 Restore"
+        return ""
 
     @property
     def passed(self) -> bool:
-        if not (self.src_ok and self.dest_ok and self.dest_blob_ok):
-            return False
-        if not self.src_backup_ok:
-            return False
-        if self.unc_ok is False:
-            return False
-        if not self.src_blob_ok:
-            return False
-        return True
+        return not self.blocked_step
 
     # Back-compat for older UI references
     @property
     def blob_ok(self) -> bool:
-        return self.src_blob_ok and self.dest_blob_ok
+        return self.src_blob_ok and bool(self.dest_blob_ok)
 
     @property
     def blob_detail(self) -> str:
@@ -64,21 +73,23 @@ class PrerequisiteRowResult:
 
     def summary_block_lines(self) -> List[str]:
         """Human-readable end-of-run summary for the prerequisites log panel."""
+        if self.timeout_stage:
+            return [f"OVERALL: FAIL ({self.label})", self.src_detail, "Run Quick check again before migration."]
         failures: List[str] = []
         if not self.src_ok:
-            failures.append(f"Source SQL connection — {self.src_detail or 'failed'}")
+            failures.append(f"1/3 Backup: source SQL connection — {self.src_detail or 'failed'}")
         elif not self.src_backup_ok:
             failures.append(
-                f"Source BACKUP DATABASE permission — {self.src_backup_detail or 'denied'}"
+                f"1/3 Backup: BACKUP DATABASE permission — {self.src_backup_detail or 'denied'}"
             )
-        if not self.dest_ok:
-            failures.append(f"Destination SQL connection — {self.dest_detail or 'failed'}")
         if self.unc_ok is False:
-            failures.append(f"Source UNC backup path — {self.unc_detail or 'not reachable by SQL'}")
+            failures.append(f"1/3 Backup: source UNC path — {self.unc_detail or 'not reachable by SQL'}")
         if not self.src_blob_ok:
-            failures.append(f"UNC / blob (source path) — {self.src_blob_detail or 'failed'}")
-        if not self.dest_blob_ok:
-            failures.append(f"Destination SQL → blob — {self.dest_blob_detail or 'failed'}")
+            failures.append(f"2/3 Upload: workstation → Blob — {self.src_blob_detail or 'failed'}")
+        if not self.dest_ok:
+            failures.append(f"3/3 Restore: destination SQL connection — {self.dest_detail or 'failed'}")
+        if self.dest_blob_ok is False:
+            failures.append(f"3/3 Restore: destination SQL → Blob — {self.dest_blob_detail or 'failed'}")
 
         lines: List[str] = ["", "--- Quick check result ---"]
         overall = "PASS" if self.passed else "FAIL"
@@ -89,6 +100,8 @@ class PrerequisiteRowResult:
             lines.append("Failed (migration blocked until fixed):")
             for item in failures:
                 lines.append(f"  • {item}")
+            if self.dest_blob_ok is None:
+                lines.append(f"Skipped: restore read test — {self.dest_blob_detail}")
         else:
             lines.append("")
             lines.append("Required checks: all passed.")
@@ -145,12 +158,14 @@ _QUICK_ODBC_TIMEOUT = 20
 
 
 def _run_with_timeout(seconds: float, fn: Callable[..., T], *args: Any, **kwargs: Any) -> Optional[T]:
-    with ThreadPoolExecutor(max_workers=1) as ex:
-        fut = ex.submit(fn, *args, **kwargs)
-        try:
-            return fut.result(timeout=seconds)
-        except FuturesTimeoutError:
-            return None
+    ex = ThreadPoolExecutor(max_workers=1)
+    try:
+        return ex.submit(fn, *args, **kwargs).result(timeout=seconds)
+    except FuturesTimeoutError:
+        return None
+    finally:
+        # A context manager would wait for the timed-out ODBC call on exit.
+        ex.shutdown(wait=False, cancel_futures=True)
 
 
 def _unc_path_candidates(raw_path: str) -> List[str]:
@@ -507,7 +522,7 @@ def test_src_sql_unc_light(
         fr = cur.fetchone()
         cur.close()
         conn.close()
-        if fr and (int(fr[2] or 0) == 1 or int(fr[1] or 0) == 1):
+        if fr and int(fr[1] or 0) == 1:
             return True, "Folder reachable by SQL (no write probe)", warnings
         return False, "SQL cannot see UNC folder/path", warnings
     except Exception as ex:
@@ -670,10 +685,8 @@ def test_sql_blob_access(
     log: LogFn,
 ) -> tuple[bool, str]:
     try:
-        from ..backup.blob_sql_probe import headeronly_error_means_blob_readable
         from ..restore.restore_from_blob import run_test_blob_headeronly_via_sql_odbc
     except ImportError:
-        from src.backup.blob_sql_probe import headeronly_error_means_blob_readable
         from src.restore.restore_from_blob import run_test_blob_headeronly_via_sql_odbc
 
     bf = _blob_fields(row)
@@ -693,69 +706,19 @@ def test_sql_blob_access(
         target_managed_instance=target_managed_instance,
         blob_auth_mode=_norm_blob_mode(bf["blob_auth_mode"]),
         storage_account_url=bf["blob_account_url"],
+        synthetic_probe=True,
     )
-    if (result.get("status") or "").lower() == "success":
-        return True, f"{role} SQL can read blob (HEADERONLY)."
+    if result.get("status") == "probe_read":
+        return True, f"{role} SQL read the temporary Blob probe."
     err = (result.get("error") or result.get("message") or "SQL blob test failed").strip()
-    diag = (result.get("diagnostic") or "").strip()
-    if diag:
-        err = f"{err} — {diag[:200]}"
-    if headeronly_error_means_blob_readable(err):
-        return True, f"{role} SQL reached blob storage (tool connectivity probe)."
-    return False, err[:400]
-
-
-def test_unc_to_blob(
-    row: Dict[str, Any],
-    backup_path: str,
-    src_sql_unc: Optional[bool],
-    log: LogFn,
-    *,
-    skip_unc_probe: bool = False,
-) -> tuple[bool, str]:
-    """UNC backup folder + configured blob (upload/landing path)."""
-    storage_ok, storage_msg = test_blob_container_quick(row, log)
-    if not storage_ok:
-        return False, storage_msg
-    raw = (backup_path or "").strip()
-    if not raw:
-        log("UNC→Blob: blob only (no UNC path on row).")
-        return True, "Blob container OK"
-    if skip_unc_probe:
-        log("UNC→Blob: fast mode (blob OK; UNC write probe skipped).")
-        return True, "Blob OK (UNC write probe skipped)"
-    if src_sql_unc is not True:
-        return False, "Source UNC backup probe must pass before UNC→Blob"
-    log("UNC→Blob: probe .bak path + blob container.")
-    return True, "SQL backup path + blob"
-
-
-def test_dest_sql_blob(row: Dict[str, Any], log: LogFn) -> tuple[bool, str]:
-    """Destination SQL host can read blob via tool-owned probe (never a customer .bak)."""
-    try:
-        from ..backup.blob_sql_probe import (
-            TOOL_BLOB_SQL_PROBE_REL_PATH,
-            ensure_tool_blob_sql_probe_uploaded,
-        )
-    except ImportError:
-        from src.backup.blob_sql_probe import (
-            TOOL_BLOB_SQL_PROBE_REL_PATH,
-            ensure_tool_blob_sql_probe_uploaded,
-        )
-
-    bf = _blob_fields(row)
-    probe_row = {**row, **bf}
-    log(
-        "Destination SQL→blob: fixed tool probe "
-        f"({TOOL_BLOB_SQL_PROBE_REL_PATH}) — does not use database backups in the container."
+    hint = (
+        "Check the SQL host's DNS, private endpoint, storage firewall and SAS or identity read access."
     )
-    uploaded, up_msg = ensure_tool_blob_sql_probe_uploaded(probe_row, log)
-    if not uploaded:
-        log(
-            f"[WARN] Could not ensure tool probe in blob ({up_msg}). "
-            "HEADERONLY will still run if the probe was uploaded earlier."
-        )
+    return False, f"{server}: {err[:400]} — {hint}"
 
+
+def test_dest_sql_blob(row: Dict[str, Any], log: LogFn, probe_path: str) -> tuple[bool, str]:
+    """Destination SQL must open this run's probe via the restore credential."""
     def _headeronly() -> tuple[bool, str]:
         return test_sql_blob_access(
             "Destination",
@@ -764,8 +727,8 @@ def test_dest_sql_blob(row: Dict[str, Any], log: LogFn) -> tuple[bool, str]:
             str(row.get("dest_user") or ""),
             row.get("dest_password"),
             row,
-            TOOL_BLOB_SQL_PROBE_REL_PATH,
-            target_managed_instance=bool(row.get("dest_managed_instance") or row.get("target_managed_instance")),
+            probe_path,
+            target_managed_instance=prerequisite_target_mi(row),
             log=log,
         )
 
@@ -782,14 +745,27 @@ def run_row_prerequisites_bounded(
     timeout_sec: int = ROW_PREREQ_TIMEOUT_SEC,
 ) -> PrerequisiteRowResult:
     """Run row checks with a hard wall-clock timeout so the UI does not hang."""
-    out = _run_with_timeout(timeout_sec, run_row_prerequisites, row, log)
+    stage = "starting"
+    expired = threading.Event()
+
+    def track(msg: str) -> None:
+        nonlocal stage
+        if msg.startswith("Step "):
+            if expired.is_set():
+                raise TimeoutError("Prerequisite check expired")
+            stage = msg
+        if log:
+            log(msg)
+
+    out = _run_with_timeout(timeout_sec, run_row_prerequisites, row, track)
     if out is not None:
         return out
+    expired.set()
     label = (
         str(row.get("row_label") or row.get("label") or "").strip()
         or f"{row.get('src_db', '?')} → {row.get('dest_db', '?')}"
     )
-    msg = f"Prerequisite check timed out after {timeout_sec}s"
+    msg = f"Prerequisite check timed out after {timeout_sec}s during {stage}"
     result = PrerequisiteRowResult(
         label=label,
         src_ok=False,
@@ -805,7 +781,7 @@ def run_row_prerequisites_bounded(
         unc_ok=False,
         unc_detail=msg,
         warnings=[msg],
-        logs=[msg, f"=== {label} ==="],
+        timeout_stage=stage,
     )
     result.logs.extend(result.summary_block_lines())
     return result
@@ -833,9 +809,7 @@ def run_row_prerequisites(row: Dict[str, Any], log: Optional[LogFn] = None) -> P
         _log(msg)
 
     inner(f"=== {label} ===")
-    inner(
-        "Quick sanity only — connectivity, BACKUP DATABASE permission, storage; does not migrate data."
-    )
+    inner("Step 1/3 Backup: source SQL and BACKUP DATABASE permission")
     skip_unc = bool(row.get("_skip_unc_probe") or row.get("skip_unc_probe"))
 
     src_ok, src_msg = test_sql_connection(
@@ -863,16 +837,7 @@ def run_row_prerequisites(row: Dict[str, Any], log: Optional[LogFn] = None) -> P
         if not src_backup_ok:
             warnings.append(src_backup_msg)
 
-    dest_ok, dest_msg, dest_warnings, dest_db_exists = test_dest_server(
-        str(row.get("dest_server") or ""),
-        str(row.get("dest_db") or ""),
-        str(row.get("dest_auth") or "entra_mfa"),
-        str(row.get("dest_user") or ""),
-        row.get("dest_password"),
-        inner,
-    )
-    warnings.extend(dest_warnings)
-
+    inner("Step 1/3 Backup: UNC folder")
     backup_path = (
         str(row.get("backup_unc_path") or row.get("local_backup_path") or row.get("backup_path") or "").strip()
     )
@@ -898,18 +863,38 @@ def run_row_prerequisites(row: Dict[str, Any], log: Optional[LogFn] = None) -> P
         )
     warnings.extend(unc_warnings)
 
-    inner("--- UNC → blob ---")
-    unc_blob_ok, unc_blob_msg = test_unc_to_blob(
-        row, backup_path, unc_ok, inner, skip_unc_probe=skip_unc
+    inner("Step 3/3 Restore: destination SQL connection")
+    dest_ok, dest_msg, dest_warnings, dest_db_exists = test_dest_server(
+        str(row.get("dest_server") or ""),
+        str(row.get("dest_db") or ""),
+        str(row.get("dest_auth") or "entra_mfa"),
+        str(row.get("dest_user") or ""),
+        row.get("dest_password"),
+        inner,
     )
-    src_blob_ok = unc_blob_ok
-    src_blob_msg = unc_blob_msg
+    warnings.extend(dest_warnings)
 
-    inner("--- Destination SQL → blob ---")
-    dest_blob_ok, dest_blob_msg = test_dest_sql_blob(row, inner)
-
-    if src_ok and dest_ok and unc_blob_ok and dest_blob_ok and (unc_ok is None or unc_ok):
-        inner("Sanity OK — migration prerequisites look reachable.")
+    inner("Step 2/3 Upload: workstation → Blob")
+    src_blob_ok = False
+    dest_blob_ok = None
+    dest_blob_msg = "Probe upload failed"
+    fields = _blob_fields(row)
+    fields["blob_auth_mode"] = _norm_blob_mode(fields["blob_auth_mode"])
+    try:
+        with uploaded_sql_probe(fields, inner) as probe:
+            src_blob_ok, src_blob_msg = True, "Temporary probe uploaded"
+            inner("Step 3/3 Restore: destination SQL → Blob")
+            if dest_ok:
+                dest_blob_ok, dest_blob_msg = test_dest_sql_blob(row, inner, probe)
+                inner(dest_blob_msg)
+            else:
+                dest_blob_msg = "Destination SQL connection failed"
+    except Exception as ex:
+        error = redact_sensitive_text(str(ex))[:400]
+        if src_blob_ok:
+            dest_blob_ok, dest_blob_msg = False, error
+        else:
+            src_blob_msg = error
 
     result = PrerequisiteRowResult(
         label=label,
